@@ -6,7 +6,6 @@ export interface UserProfile {
   avatarUrl: string | null;
   authProvider: string;
   isAdmin: boolean;
-  syncIntervalMinutes: number;
   createdAt?: string;
 }
 
@@ -32,12 +31,15 @@ export interface AdminOidcGoogle {
 
 export interface AdminSettings {
   localAuthEnabled: boolean;
+  syncIntervalMinutes: number;
   publicUrl: string;
   authentik: AdminOidcAuthentik;
   google: AdminOidcGoogle;
 }
 
 export interface AuthProvidersInfo {
+  version?: string;
+  repoUrl?: string;
   hasUsers: boolean;
   localAuthEnabled: boolean;
   canRegisterAdmin: boolean;
@@ -65,6 +67,7 @@ export interface EmbyServerInfo {
   importHistory: boolean;
   initialSyncDone: boolean;
   enabled: boolean;
+  syncing?: boolean;
   lastSyncAt: string | null;
   lastSyncStatus: string | null;
   lastSyncError: string | null;
@@ -90,6 +93,20 @@ export interface UpNextItem {
   runtimeMinutes: number;
   posterUrl: string | null;
   backdropUrl?: string | null;
+}
+
+export interface LatestItem {
+  id: number;
+  mediaType: 'movie' | 'series' | 'episode';
+  title: string;
+  year: number | null;
+  runtimeMinutes: number;
+  dateAdded: string | null;
+  serverId: number;
+  serverName: string;
+  libraryId: number;
+  libraryName: string;
+  posterUrl: string | null;
 }
 
 export interface WatchEventItem {
@@ -129,6 +146,7 @@ export interface DashboardData {
     currentStreakDays: number;
   };
   upNext: UpNextItem[];
+  latest: LatestItem[];
   recentHistory: WatchEventItem[];
   heatmap: HeatmapPoint[];
   libraries: LibraryInfo[];
@@ -248,7 +266,10 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getProviders: () => apiFetch<AuthProvidersInfo>('/api/auth/providers'),
-  getMe: () => apiFetch<{ user: UserProfile; adminSettings?: AdminSettings }>('/api/auth/me'),
+  getMe: () =>
+    apiFetch<{ version: string; repoUrl: string; user: UserProfile; adminSettings?: AdminSettings }>(
+      '/api/auth/me',
+    ),
   login: (username: string, password: string) =>
     apiFetch<{ user: UserProfile }>('/api/auth/login', {
       method: 'POST',
@@ -260,13 +281,14 @@ export const api = {
       body: JSON.stringify({ username, password, displayName }),
     }),
   logout: () => apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
-  updatePreferences: (payload: { displayName?: string; syncIntervalMinutes?: number }) =>
+  updatePreferences: (payload: { displayName?: string }) =>
     apiFetch<{ user: UserProfile }>('/api/auth/preferences', {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
   updateAdminSettings: (payload: {
     localAuthEnabled?: boolean;
+    syncIntervalMinutes?: number;
     authentik?: Partial<AdminOidcAuthentik> & { clientSecret?: string };
     google?: Partial<AdminOidcGoogle> & { clientSecret?: string };
   }) =>
@@ -282,6 +304,7 @@ export const api = {
     }),
 
   getServers: () => apiFetch<{ servers: EmbyServerInfo[] }>('/api/servers'),
+  getSyncStatus: () => apiFetch<{ syncing: boolean; syncingServerIds: number[] }>('/api/servers/sync-status'),
   probeApiKey: (baseUrl: string, apiKey: string) =>
     apiFetch<{ serverName: string; users: Array<{ id: string; name: string }> }>(
       '/api/servers/probe-api-key',
@@ -308,16 +331,14 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
-  syncServer: (id: number) =>
-    apiFetch<{ result: { eventsAdded: number; error?: string }; server: EmbyServerInfo }>(
-      `/api/servers/${id}/sync`,
-      { method: 'POST' },
-    ),
+  syncServer: (id: number, full = false) =>
+    apiFetch<{ started: boolean; syncing: boolean }>(`/api/servers/${id}/sync${full ? '?full=true' : ''}`, {
+      method: 'POST',
+    }),
   syncAll: () =>
-    apiFetch<{ results: Array<{ serverId: number; serverName: string; eventsAdded: number; error?: string }> }>(
-      '/api/servers/sync-all',
-      { method: 'POST' },
-    ),
+    apiFetch<{ started: boolean; syncing: boolean }>('/api/servers/sync-all', {
+      method: 'POST',
+    }),
 
   getDashboard: () => apiFetch<DashboardData>(`/api/dashboard?tzOffset=${getLocalTzOffset()}`),
   getHistory: (params: {

@@ -98,7 +98,7 @@ export function loadConfig(): AppConfig {
     publicUrl,
     appSecret,
     cookieSecure,
-    defaultSyncIntervalMinutes: Math.max(1, Number(process.env.SYNC_INTERVAL_MINUTES || 5)),
+    defaultSyncIntervalMinutes: Math.max(1, Number(process.env.SYNC_INTERVAL_MINUTES || 60)),
     allowLocalAuthEnv: parseBool(process.env.ALLOW_LOCAL_AUTH, true),
     tmdbApiKeyEnv: (process.env.TMDB_API_KEY || '').trim(),
     envOidcDefaults,

@@ -22,14 +22,15 @@ export interface EmbyItem {
   Name: string;
   Type: string; // 'Movie' | 'Episode' | 'Series'
   ProductionYear?: number;
+  DateCreated?: string;
   RunTimeTicks?: number;
   Overview?: string;
   Genres?: string[];
   ProviderIds?: Record<string, string>;
   SeriesId?: string;
   SeriesName?: string;
-  ParentIndexNumber?: number; // Season number
-  IndexNumber?: number; // Episode number
+  ParentIndexNumber?: number;
+  IndexNumber?: number;
   ImageTags?: Record<string, string>;
   SeriesPrimaryImageTag?: string;
   BackdropImageTags?: string[];
@@ -43,7 +44,7 @@ export interface EmbyItem {
 }
 
 const CLIENT_HEADER =
-  'MediaBrowser Client="EmbyLog", Device="DockerServer", DeviceId="embylog-server-v1", Version="1.0.0"';
+  'MediaBrowser Client="EmbyTracktv", Device="DockerServer", DeviceId="embytracktv-server-v1", Version="1.2.0"';
 
 export function normalizeBaseUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim().replace(/\/+$/, '');
@@ -172,7 +173,7 @@ export async function getLibrarySeriesMap(
 ): Promise<Map<string, EmbyItem>> {
   const map = new Map<string, EmbyItem>();
   let startIndex = 0;
-  const limit = 200;
+  const limit = 250;
 
   while (true) {
     const params = new URLSearchParams({
@@ -205,10 +206,11 @@ export async function getPlayedItemsInLibrary(
   token: string,
   userId: string,
   libraryId: string,
+  maxItems?: number,
 ): Promise<EmbyItem[]> {
   const results: EmbyItem[] = [];
   let startIndex = 0;
-  const limit = 250;
+  const pageSize = maxItems ? Math.min(maxItems, 250) : 250;
 
   while (true) {
     const params = new URLSearchParams({
@@ -220,7 +222,7 @@ export async function getPlayedItemsInLibrary(
       SortOrder: 'Descending',
       Fields: 'ProviderIds,Genres,Overview,RunTimeTicks,ProductionYear,ImageTags,BackdropImageTags',
       StartIndex: String(startIndex),
-      Limit: String(limit),
+      Limit: String(pageSize),
     });
     const res = await embyFetch<{ Items?: EmbyItem[]; TotalRecordCount?: number }>(
       baseUrl,
@@ -229,12 +231,35 @@ export async function getPlayedItemsInLibrary(
     );
     const items = res.Items || [];
     results.push(...items);
-    if (items.length < limit || startIndex + items.length >= (res.TotalRecordCount ?? 0)) {
+    if (maxItems && results.length >= maxItems) {
+      return results.slice(0, maxItems);
+    }
+    if (items.length < pageSize || startIndex + items.length >= (res.TotalRecordCount ?? 0)) {
       break;
     }
-    startIndex += limit;
+    startIndex += pageSize;
   }
   return results;
+}
+
+// Global Resume order (exact same endpoint as nas-tools-new!) for authoritative cross-library ordering
+export async function getGlobalResumeItems(
+  baseUrl: string,
+  token: string,
+  userId: string,
+  limit = 36,
+): Promise<EmbyItem[]> {
+  const params = new URLSearchParams({
+    MediaTypes: 'Video',
+    Limit: String(limit),
+    Fields: 'ProviderIds,Genres,Overview,RunTimeTicks,ProductionYear,ImageTags,BackdropImageTags',
+  });
+  const res = await embyFetch<{ Items?: EmbyItem[] }>(
+    baseUrl,
+    `/emby/Users/${encodeURIComponent(userId)}/Items/Resume?${params.toString()}`,
+    { token, timeoutMs: 20_000 },
+  );
+  return res.Items || [];
 }
 
 export async function getResumeItemsInLibrary(
@@ -252,6 +277,25 @@ export async function getResumeItemsInLibrary(
   const res = await embyFetch<{ Items?: EmbyItem[] }>(
     baseUrl,
     `/emby/Users/${encodeURIComponent(userId)}/Items/Resume?${params.toString()}`,
+    { token, timeoutMs: 20_000 },
+  );
+  return res.Items || [];
+}
+
+export async function getGlobalNextUp(
+  baseUrl: string,
+  token: string,
+  userId: string,
+  limit = 36,
+): Promise<EmbyItem[]> {
+  const params = new URLSearchParams({
+    UserId: userId,
+    Limit: String(limit),
+    Fields: 'ProviderIds,Genres,Overview,RunTimeTicks,ProductionYear,ImageTags,BackdropImageTags',
+  });
+  const res = await embyFetch<{ Items?: EmbyItem[] }>(
+    baseUrl,
+    `/emby/Shows/NextUp?${params.toString()}`,
     { token, timeoutMs: 20_000 },
   );
   return res.Items || [];
@@ -277,6 +321,28 @@ export async function getNextUpInLibrary(
   return res.Items || [];
 }
 
+// Emby Latest added items per library (inspired by nas-tools-new get_latest)
+export async function getLatestItemsInLibrary(
+  baseUrl: string,
+  token: string,
+  userId: string,
+  libraryId: string,
+  limit = 16,
+): Promise<EmbyItem[]> {
+  const params = new URLSearchParams({
+    ParentId: libraryId,
+    Limit: String(limit),
+    IncludeItemTypes: 'Movie,Series',
+    Fields: 'ProviderIds,ProductionYear,DateCreated,RunTimeTicks,ImageTags,BackdropImageTags',
+  });
+  const res = await embyFetch<EmbyItem[]>(
+    baseUrl,
+    `/emby/Users/${encodeURIComponent(userId)}/Items/Latest?${params.toString()}`,
+    { token, timeoutMs: 20_000 },
+  );
+  return Array.isArray(res) ? res : [];
+}
+
 export async function downloadEmbyImage(
   baseUrl: string,
   token: string,
@@ -286,7 +352,7 @@ export async function downloadEmbyImage(
 ): Promise<{ buffer: Buffer; contentType: string } | null> {
   const url = `${normalizeBaseUrl(baseUrl)}/emby/Items/${encodeURIComponent(itemId)}/Images/${imageType}?maxWidth=${maxWidth}&quality=85`;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
+  const timer = setTimeout(() => controller.abort(), 12_000);
   try {
     const res = await fetch(url, {
       headers: {

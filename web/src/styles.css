@@ -141,6 +141,51 @@ button {
   place-items: center;
 }
 
+.version-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.16rem 0.5rem;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 0.74rem;
+  font-weight: 600;
+  text-decoration: none;
+  flex-shrink: 0;
+  transition: color 0.15s, border-color 0.15s;
+}
+
+.version-pill:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.action-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.inline-feedback {
+  font-size: 0.85rem;
+  font-weight: 500;
+  padding: 0.35rem 0.65rem;
+  border-radius: var(--radius-sm);
+}
+
+.inline-feedback.info {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.inline-feedback.error {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
 .desktop-nav {
   display: flex;
   align-items: center;

@@ -63,6 +63,8 @@ export interface MediaItemRow {
   tvdb_id: string | null;
   poster_path: string | null;
   backdrop_path: string | null;
+  poster_source_json: string | null;
+  backdrop_source_json: string | null;
   tmdb_enriched: number;
   updated_at: string;
 }
@@ -73,9 +75,17 @@ export class AppDatabase {
   constructor(dbPath: string) {
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.migrate();
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   private migrate(): void {
@@ -95,7 +105,7 @@ export class AppDatabase {
         auth_provider TEXT NOT NULL DEFAULT 'local',
         provider_subject TEXT,
         is_admin INTEGER NOT NULL DEFAULT 0,
-        sync_interval_minutes INTEGER NOT NULL DEFAULT 5,
+        sync_interval_minutes INTEGER NOT NULL DEFAULT 60,
         tmdb_api_key_enc TEXT,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -157,6 +167,8 @@ export class AppDatabase {
         tvdb_id TEXT,
         poster_path TEXT,
         backdrop_path TEXT,
+        poster_source_json TEXT,
+        backdrop_source_json TEXT,
         tmdb_enriched INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
@@ -203,6 +215,25 @@ export class AppDatabase {
         UNIQUE(server_id, library_db_id, media_item_id, kind)
       );
 
+      CREATE TABLE IF NOT EXISTS latest_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        server_id INTEGER NOT NULL REFERENCES emby_servers(id) ON DELETE CASCADE,
+        library_db_id INTEGER NOT NULL REFERENCES emby_libraries(id) ON DELETE CASCADE,
+        emby_item_id TEXT NOT NULL,
+        canonical_key TEXT NOT NULL,
+        media_type TEXT NOT NULL CHECK(media_type IN ('movie', 'series', 'episode')),
+        title TEXT NOT NULL,
+        year INTEGER,
+        runtime_minutes INTEGER NOT NULL DEFAULT 0,
+        date_added TEXT,
+        poster_path TEXT,
+        poster_source_json TEXT,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(server_id, library_db_id, emby_item_id)
+      );
+
       CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
       CREATE INDEX IF NOT EXISTS idx_servers_user ON emby_servers(user_id);
       CREATE INDEX IF NOT EXISTS idx_libs_server ON emby_libraries(server_id);
@@ -210,7 +241,12 @@ export class AppDatabase {
       CREATE INDEX IF NOT EXISTS idx_watch_user_date ON watch_events(user_id, watched_at DESC);
       CREATE INDEX IF NOT EXISTS idx_watch_user_media ON watch_events(user_id, media_item_id);
       CREATE INDEX IF NOT EXISTS idx_upnext_user ON up_next_items(user_id);
+      CREATE INDEX IF NOT EXISTS idx_latest_user ON latest_items(user_id);
     `);
+
+    // Backward-compatible upgrades for existing v1.0 / v1.1 SQLite files
+    this.ensureColumn('media_items', 'poster_source_json', 'TEXT');
+    this.ensureColumn('media_items', 'backdrop_source_json', 'TEXT');
   }
 
   public getSetting(key: string): string | null {

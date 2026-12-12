@@ -1,6 +1,8 @@
 import { AppConfig } from './config.js';
 import { AppDatabase } from './db.js';
+import { getGlobalSyncIntervalMinutes } from './auth.js';
 import { syncEmbyServer } from './sync.js';
+import { logger } from './logger.js';
 
 export class SyncScheduler {
   private timer: NodeJS.Timeout | null = null;
@@ -13,14 +15,18 @@ export class SyncScheduler {
 
   public start(): void {
     if (this.timer) return;
-    // Check every 30 seconds which Emby servers are due for polling
+    const intervalMins = getGlobalSyncIntervalMinutes(this.database, this.config);
+    logger.info('scheduler', `定时同步调度器已启动，当前全站轮询间隔 ${intervalMins} 分钟`);
+
+    // Check every 60 seconds which Emby servers are due for polling
     this.timer = setInterval(() => {
       void this.tick();
-    }, 30_000);
-    // Run an initial check 8 seconds after boot
+    }, 60_000);
+
+    // Run an initial light check 15 seconds after boot (never blocks startup healthcheck)
     setTimeout(() => {
       void this.tick();
-    }, 8_000);
+    }, 15_000);
   }
 
   public stop(): void {
@@ -34,28 +40,30 @@ export class SyncScheduler {
     if (this.running) return;
     this.running = true;
     try {
+      const intervalMinutes = getGlobalSyncIntervalMinutes(this.database, this.config);
+      const intervalMs = Math.max(1, intervalMinutes) * 60_000;
+
       const rows = this.database.db
         .prepare(`
-          SELECT s.id, s.last_sync_at, u.sync_interval_minutes
-          FROM emby_servers s
-          JOIN users u ON u.id = s.user_id
-          WHERE s.enabled = 1
+          SELECT id, name, last_sync_at
+          FROM emby_servers
+          WHERE enabled = 1
         `)
         .all() as Array<{
         id: number;
+        name: string;
         last_sync_at: string | null;
-        sync_interval_minutes: number;
       }>;
 
       const now = Date.now();
       for (const row of rows) {
-        const intervalMs = Math.max(1, row.sync_interval_minutes || this.config.defaultSyncIntervalMinutes) * 60_000;
         const lastMs = row.last_sync_at ? Date.parse(row.last_sync_at) : 0;
         if (!lastMs || Number.isNaN(lastMs) || now - lastMs >= intervalMs) {
+          logger.info('scheduler', `触发定时轮询同步: ${row.name} (#${row.id})`);
           try {
             await syncEmbyServer(this.database, this.config, row.id);
           } catch (err) {
-            console.error(`[scheduler] server ${row.id} sync error:`, err);
+            logger.error('scheduler', `服务器 ${row.name} (#${row.id}) 定时同步异常`, err);
           }
         }
       }

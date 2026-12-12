@@ -1,11 +1,13 @@
 import { ReactNode } from 'react';
-import { BarChart3, Clock, Film, Home, RefreshCw, Settings } from 'lucide-react';
+import { BarChart3, Clock, ExternalLink, Film, Home, RefreshCw, Settings } from 'lucide-react';
 import { UserProfile } from '../api';
 
 export type NavTab = 'home' | 'history' | 'stats' | 'settings';
 
 interface LayoutProps {
   user: UserProfile;
+  version: string;
+  repoUrl: string;
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   syncing: boolean;
@@ -22,6 +24,8 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Home }> = [
 
 export function Layout({
   user,
+  version,
+  repoUrl,
   activeTab,
   onSelectTab,
   syncing,
@@ -44,6 +48,17 @@ export function Layout({
               <Film size={16} />
             </span>
             <span>EmbyTracktv</span>
+          </a>
+
+          <a
+            href={`${repoUrl}/releases`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="version-pill"
+            title="前往 GitHub 查看版本与更新日志"
+          >
+            <span>v{version}</span>
+            <ExternalLink size={11} />
           </a>
 
           <nav className="desktop-nav" aria-label="主导航">
@@ -70,10 +85,10 @@ export function Layout({
               className="btn btn-sm"
               disabled={syncing}
               onClick={onSyncAll}
-              title="立即同步所有已启用的 Emby 服务器"
+              title="后台异步同步所有已启用的 Emby 服务器（不会卡住页面）"
             >
               <RefreshCw size={15} className={syncing ? 'spin' : undefined} />
-              <span>{syncing ? '同步中...' : '立即同步'}</span>
+              <span>{syncing ? '后台同步中...' : '立即同步'}</span>
             </button>
 
             <div className="user-pill hide-mobile" title={user.email || user.username}>

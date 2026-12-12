@@ -4,6 +4,7 @@ import { Router } from 'express';
 import { AppConfig } from '../config.js';
 import { AppDatabase } from '../db.js';
 import { AuthedRequest, requireAuth } from '../auth.js';
+import { ensureLatestItemPoster, ensureMediaImage } from '../images.js';
 
 const VISIBLE_LIBRARY_CLAUSE = '(we.library_db_id IS NULL OR el.is_visible = 1)';
 
@@ -19,7 +20,7 @@ function toLocalDayKey(isoUtc: string, tzOffsetMinutes: number): string {
 
 function parseTzOffset(raw: unknown): number {
   const n = Number(raw);
-  if (!Number.isFinite(n)) return 480; // Default UTC+8
+  if (!Number.isFinite(n)) return 480;
   return Math.max(-720, Math.min(840, Math.round(n)));
 }
 
@@ -29,7 +30,6 @@ function calculateStreak(dayKeys: Set<string>, tzOffsetMinutes: number): number 
     `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
 
   const cursor = new Date(Date.UTC(nowShifted.getUTCFullYear(), nowShifted.getUTCMonth(), nowShifted.getUTCDate()));
-  // If nothing watched today yet, allow streak ending yesterday
   if (!dayKeys.has(fmt(cursor))) {
     cursor.setUTCDate(cursor.getUTCDate() - 1);
   }
@@ -39,6 +39,20 @@ function calculateStreak(dayKeys: Set<string>, tzOffsetMinutes: number): number 
     cursor.setUTCDate(cursor.getUTCDate() - 1);
   }
   return streak;
+}
+
+function mediaPosterUrl(row: Record<string, unknown>, idField = 'mediaId'): string | null {
+  if (row.posterPath || row.posterSourceJson) {
+    return `/api/media/${row[idField]}/image/poster`;
+  }
+  return null;
+}
+
+function mediaBackdropUrl(row: Record<string, unknown>, idField = 'mediaId'): string | null {
+  if (row.backdropPath || row.backdropSourceJson) {
+    return `/api/media/${row[idField]}/image/backdrop`;
+  }
+  return null;
 }
 
 function getUserLibrariesFlat(database: AppDatabase, userId: number) {
@@ -79,16 +93,17 @@ function getDeduplicatedUpNext(database: AppDatabase, userId: number) {
              m.media_type as mediaType, m.title, m.series_title as seriesTitle,
              m.season_number as seasonNumber, m.episode_number as episodeNumber,
              m.year, m.runtime_minutes as runtimeMinutes,
-             m.poster_path as posterPath, m.backdrop_path as backdropPath
+             m.poster_path as posterPath, m.backdrop_path as backdropPath,
+             m.poster_source_json as posterSourceJson, m.backdrop_source_json as backdropSourceJson
       FROM up_next_items u
       JOIN emby_servers es ON es.id = u.server_id
       JOIN emby_libraries el ON el.id = u.library_db_id
       JOIN media_items m ON m.id = u.media_item_id
       WHERE u.user_id = ? AND el.is_visible = 1 AND el.sync_enabled = 1
+      ORDER BY u.sort_order ASC, u.id ASC
     `)
     .all(userId) as Array<Record<string, unknown>>;
 
-  // Gather all media_item_ids already watched across ALL servers + latest watch timestamp per series
   const watchedMediaIds = new Set<number>();
   const latestSeriesWatchMs = new Map<string, number>();
 
@@ -120,17 +135,35 @@ function getDeduplicatedUpNext(database: AppDatabase, userId: number) {
     }
   }
 
-  // Sort by true most-recent activity (Resume LastPlayedDate OR latest watched episode of that series) DESC
-  const scored = rows.map((row) => {
+  // Group by (serverId, kind) in Emby's exact native order (sortOrder ASC) and enforce monotonic timestamps
+  // so Emby's own #1 most-recent Resume/NextUp item is ALWAYS #1 even when LastPlayedDate is null!
+  const perServerKind = new Map<string, Array<{ row: Record<string, unknown>; groupKey: string; rankMs: number }>>();
+
+  for (const row of rows) {
     const groupKey = String(row.seriesCanonicalKey || row.canonicalKey);
     const directMs = row.lastActivityAt ? Date.parse(String(row.lastActivityAt)) : 0;
     const seriesMs = latestSeriesWatchMs.get(groupKey) ?? 0;
-    const effectiveMs = Math.max(Number.isNaN(directMs) ? 0 : directMs, seriesMs);
-    return { row, groupKey, effectiveMs };
-  });
+    const rawMs = Math.max(Number.isNaN(directMs) ? 0 : directMs, seriesMs);
+    const bucketKey = `${row.serverId}:${row.kind}`;
+    const arr = perServerKind.get(bucketKey) || [];
+    arr.push({ row, groupKey, rankMs: rawMs });
+    perServerKind.set(bucketKey, arr);
+  }
 
-  scored.sort((a, b) => {
-    if (b.effectiveMs !== a.effectiveMs) return b.effectiveMs - a.effectiveMs;
+  const allScored: Array<{ row: Record<string, unknown>; groupKey: string; rankMs: number }> = [];
+  for (const arr of perServerKind.values()) {
+    arr.sort((a, b) => Number(a.row.sortOrder) - Number(b.row.sortOrder));
+    // Walk from oldest (bottom) to newest (top) so higher Emby native rank always has >= timestamp
+    for (let i = arr.length - 2; i >= 0; i--) {
+      if (arr[i].rankMs <= arr[i + 1].rankMs) {
+        arr[i].rankMs = arr[i + 1].rankMs + 1000;
+      }
+    }
+    allScored.push(...arr);
+  }
+
+  allScored.sort((a, b) => {
+    if (b.rankMs !== a.rankMs) return b.rankMs - a.rankMs;
     if (a.row.kind !== b.row.kind) return a.row.kind === 'resume' ? -1 : 1;
     return Number(a.row.sortOrder) - Number(b.row.sortOrder);
   });
@@ -138,18 +171,18 @@ function getDeduplicatedUpNext(database: AppDatabase, userId: number) {
   const seenGroup = new Set<string>();
   const result: Array<Record<string, unknown>> = [];
 
-  for (const { row, groupKey } of scored) {
+  for (const { row, groupKey } of allScored) {
     const mediaId = Number(row.mediaId);
-    // If an episode is listed as "next_up" on Server A, but user already finished watching it on Server B, skip it!
     if (row.kind === 'next_up' && watchedMediaIds.has(mediaId)) {
       continue;
     }
     if (seenGroup.has(groupKey)) continue;
     seenGroup.add(groupKey);
+    const { posterSourceJson: _ps, backdropSourceJson: _bs, ...clean } = row;
     result.push({
-      ...row,
-      posterUrl: row.posterPath ? `/api/posters/${row.posterPath}` : null,
-      backdropUrl: row.backdropPath ? `/api/posters/${row.backdropPath}` : null,
+      ...clean,
+      posterUrl: mediaPosterUrl(row),
+      backdropUrl: mediaBackdropUrl(row),
     });
     if (result.length >= 24) break;
   }
@@ -157,10 +190,52 @@ function getDeduplicatedUpNext(database: AppDatabase, userId: number) {
   return result;
 }
 
+function getDeduplicatedLatest(database: AppDatabase, userId: number) {
+  const rows = database.db
+    .prepare(`
+      SELECT lt.id, lt.canonical_key as canonicalKey, lt.media_type as mediaType,
+             lt.title, lt.year, lt.runtime_minutes as runtimeMinutes,
+             lt.date_added as dateAdded, lt.poster_path as posterPath,
+             lt.poster_source_json as posterSourceJson, lt.sort_order as sortOrder,
+             es.id as serverId, es.name as serverName,
+             el.id as libraryId, el.name as libraryName
+      FROM latest_items lt
+      JOIN emby_servers es ON es.id = lt.server_id
+      JOIN emby_libraries el ON el.id = lt.library_db_id
+      WHERE lt.user_id = ? AND el.is_visible = 1 AND el.sync_enabled = 1
+      ORDER BY CASE WHEN lt.date_added IS NULL THEN 1 ELSE 0 END ASC,
+               lt.date_added DESC, lt.sort_order ASC
+    `)
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const seen = new Set<string>();
+  const result: Array<Record<string, unknown>> = [];
+  for (const row of rows) {
+    const key = String(row.canonicalKey);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({
+      id: Number(row.id),
+      mediaType: row.mediaType,
+      title: row.title,
+      year: row.year,
+      runtimeMinutes: Number(row.runtimeMinutes || 0),
+      dateAdded: row.dateAdded,
+      serverId: Number(row.serverId),
+      serverName: row.serverName,
+      libraryId: Number(row.libraryId),
+      libraryName: row.libraryName,
+      posterUrl: row.posterPath || row.posterSourceJson ? `/api/latest/${row.id}/poster` : null,
+    });
+    if (result.length >= 18) break;
+  }
+  return result;
+}
+
 export function createDashboardRouter(database: AppDatabase, config: AppConfig): Router {
   const router = Router();
 
-  // Safe local poster serving (authenticated)
+  // Legacy cached poster route
   router.get('/posters/:filename', requireAuth, (req, res) => {
     const filename = String(req.params.filename || '');
     if (!/^[a-f0-9]{16,64}\.(jpg|png|webp)$/.test(filename)) {
@@ -169,6 +244,39 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
     }
     const fullPath = path.join(config.posterDir, filename);
     if (!fs.existsSync(fullPath)) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.sendFile(filename, { root: config.posterDir });
+  });
+
+  // On-demand lazy cached Emby/TMDB image for media_items (never blocks sync!)
+  router.get('/media/:id/image/:kind', requireAuth, async (req, res) => {
+    const mediaId = Number(req.params.id);
+    const kind = req.params.kind === 'backdrop' ? 'backdrop' : 'poster';
+    if (!Number.isFinite(mediaId)) {
+      res.status(400).end();
+      return;
+    }
+    const filename = await ensureMediaImage(database, config, mediaId, kind);
+    if (!filename) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.sendFile(filename, { root: config.posterDir });
+  });
+
+  // On-demand lazy cached poster for latest_items
+  router.get('/latest/:id/poster', requireAuth, async (req, res) => {
+    const latestId = Number(req.params.id);
+    if (!Number.isFinite(latestId)) {
+      res.status(400).end();
+      return;
+    }
+    const filename = await ensureLatestItemPoster(database, config, latestId);
+    if (!filename) {
       res.status(404).end();
       return;
     }
@@ -224,7 +332,6 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       }
     }
 
-    // Last 365 days heatmap data
     const nowShifted = new Date(Date.now() + tzOffset * 60_000);
     const cutoff = new Date(Date.UTC(nowShifted.getUTCFullYear(), nowShifted.getUTCMonth(), nowShifted.getUTCDate()));
     cutoff.setUTCDate(cutoff.getUTCDate() - 364);
@@ -243,9 +350,10 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
         SELECT we.id, we.watched_at as watchedAt, we.date_known as dateKnown,
                we.runtime_minutes as runtimeMinutes, we.server_name as serverName,
                we.library_name as libraryName, we.source,
-               m.media_type as mediaType, m.title, m.series_title as seriesTitle,
+               m.id as mediaId, m.media_type as mediaType, m.title, m.series_title as seriesTitle,
                m.season_number as seasonNumber, m.episode_number as episodeNumber,
-               m.year, m.poster_path as posterPath, m.backdrop_path as backdropPath
+               m.year, m.poster_path as posterPath, m.backdrop_path as backdropPath,
+               m.poster_source_json as posterSourceJson, m.backdrop_source_json as backdropSourceJson
         FROM watch_events we
         LEFT JOIN emby_libraries el ON el.id = we.library_db_id
         JOIN media_items m ON m.id = we.media_item_id
@@ -256,11 +364,12 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       .all(userId)
       .map((r) => {
         const row = r as Record<string, unknown>;
+        const { posterSourceJson: _ps, backdropSourceJson: _bs, ...clean } = row;
         return {
-          ...row,
+          ...clean,
           localDate: toLocalDayKey(String(row.watchedAt), tzOffset),
-          posterUrl: row.posterPath ? `/api/posters/${row.posterPath}` : null,
-          backdropUrl: row.backdropPath ? `/api/posters/${row.backdropPath}` : null,
+          posterUrl: mediaPosterUrl(row),
+          backdropUrl: mediaBackdropUrl(row),
         };
       });
 
@@ -285,6 +394,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
         currentStreakDays: calculateStreak(new Set(dayMap.keys()), tzOffset),
       },
       upNext: getDeduplicatedUpNext(database, userId),
+      latest: getDeduplicatedLatest(database, userId),
       recentHistory: recentRows,
       heatmap,
       libraries: getUserLibrariesFlat(database, userId),
@@ -304,11 +414,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
     const limit = Math.min(100, Math.max(10, Number(req.query.limit || 48)));
     const offset = (page - 1) * limit;
 
-    const conditions = [
-      'we.user_id = ?',
-      'we.deleted_at IS NULL',
-      VISIBLE_LIBRARY_CLAUSE,
-    ];
+    const conditions = ['we.user_id = ?', 'we.deleted_at IS NULL', VISIBLE_LIBRARY_CLAUSE];
     const params: (string | number)[] = [userId];
 
     if (!includeUndated || dateFilter) {
@@ -330,7 +436,6 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
 
     const baseWhereSql = conditions.join(' AND ');
 
-    // Build calendar counts across all matching dated rows (for the weekly date strip!)
     const calRows = database.db
       .prepare(`
         SELECT we.watched_at as watchedAt, we.runtime_minutes as runtimeMinutes
@@ -353,7 +458,6 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       .map(([date, info]) => ({ date, count: info.count, minutes: info.minutes }))
       .sort((a, b) => a.date.localeCompare(b.date));
 
-    // Apply optional single-day filter (computed in user's timezone)
     let whereSql = baseWhereSql;
     const itemParams = [...params];
     if (/^\d{4}-\d{2}-\d{2}$/.test(dateFilter)) {
@@ -379,9 +483,10 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
         SELECT we.id, we.watched_at as watchedAt, we.date_known as dateKnown,
                we.runtime_minutes as runtimeMinutes, we.server_id as serverId,
                we.server_name as serverName, we.library_name as libraryName, we.source,
-               m.media_type as mediaType, m.title, m.series_title as seriesTitle,
+               m.id as mediaId, m.media_type as mediaType, m.title, m.series_title as seriesTitle,
                m.season_number as seasonNumber, m.episode_number as episodeNumber,
-               m.year, m.poster_path as posterPath, m.backdrop_path as backdropPath
+               m.year, m.poster_path as posterPath, m.backdrop_path as backdropPath,
+               m.poster_source_json as posterSourceJson, m.backdrop_source_json as backdropSourceJson
         FROM watch_events we
         LEFT JOIN emby_libraries el ON el.id = we.library_db_id
         JOIN media_items m ON m.id = we.media_item_id
@@ -392,11 +497,12 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       .all(...itemParams, limit, offset)
       .map((r) => {
         const row = r as Record<string, unknown>;
+        const { posterSourceJson: _ps, backdropSourceJson: _bs, ...clean } = row;
         return {
-          ...row,
+          ...clean,
           localDate: Number(row.dateKnown) === 1 ? toLocalDayKey(String(row.watchedAt), tzOffset) : null,
-          posterUrl: row.posterPath ? `/api/posters/${row.posterPath}` : null,
-          backdropUrl: row.backdropPath ? `/api/posters/${row.backdropPath}` : null,
+          posterUrl: mediaPosterUrl(row),
+          backdropUrl: mediaBackdropUrl(row),
         };
       });
 
@@ -436,10 +542,10 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       .prepare(`
         SELECT we.id, we.watched_at as watchedAt, we.date_known as dateKnown,
                we.runtime_minutes as runtimeMinutes, we.server_name as serverName,
-               m.media_type as mediaType, m.canonical_key as canonicalKey,
+               m.id as mediaId, m.media_type as mediaType, m.canonical_key as canonicalKey,
                m.series_canonical_key as seriesCanonicalKey,
                m.title, m.series_title as seriesTitle, m.genres_json as genresJson,
-               m.poster_path as posterPath
+               m.poster_path as posterPath, m.poster_source_json as posterSourceJson
         FROM watch_events we
         LEFT JOIN emby_libraries el ON el.id = we.library_db_id
         JOIN media_items m ON m.id = we.media_item_id
@@ -451,6 +557,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       dateKnown: number;
       runtimeMinutes: number;
       serverName: string;
+      mediaId: number;
       mediaType: 'movie' | 'episode';
       canonicalKey: string;
       seriesCanonicalKey: string | null;
@@ -458,6 +565,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       seriesTitle: string | null;
       genresJson: string;
       posterPath: string | null;
+      posterSourceJson: string | null;
     }>;
 
     const yearsSet = new Set<string>();
@@ -497,15 +605,16 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
         episodeCount++;
         const skey = r.seriesCanonicalKey || r.seriesTitle || r.title;
         uniqueShows.add(skey);
+        const pUrl = r.posterPath || r.posterSourceJson ? `/api/media/${r.mediaId}/image/poster` : null;
         const curShow = showMap.get(skey) || {
           seriesTitle: r.seriesTitle || r.title,
           episodes: 0,
           minutes: 0,
-          posterUrl: r.posterPath ? `/api/posters/${r.posterPath}` : null,
+          posterUrl: pUrl,
         };
         curShow.episodes++;
         curShow.minutes += mins;
-        if (!curShow.posterUrl && r.posterPath) curShow.posterUrl = `/api/posters/${r.posterPath}`;
+        if (!curShow.posterUrl && pUrl) curShow.posterUrl = pUrl;
         showMap.set(skey, curShow);
       }
 
@@ -637,13 +746,13 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
         ...rows.map((r) => headers.map((h) => csvEscape(r[h])).join(',')),
       ];
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="embylog-history-${dateStamp}.csv"`);
+      res.setHeader('Content-Disposition', `attachment; filename="embytracktv-history-${dateStamp}.csv"`);
       res.send('\uFEFF' + lines.join('\r\n'));
       return;
     }
 
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="embylog-history-${dateStamp}.json"`);
+    res.setHeader('Content-Disposition', `attachment; filename="embytracktv-history-${dateStamp}.json"`);
     res.send(JSON.stringify({ exportedAt: new Date().toISOString(), count: rows.length, items: rows }, null, 2));
   });
 

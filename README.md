@@ -35,7 +35,7 @@ services:
       - TZ=Asia/Shanghai
       - DATA_DIR=/app/data
       - PUBLIC_URL=http://192.168.1.10:3080
-      - SYNC_INTERVAL_MINUTES=5
+      - SYNC_INTERVAL_MINUTES=60
       - ALLOW_LOCAL_AUTH=true
       # 可选：Emby 缺图时的 TMDB 兜底 Key
       - TMDB_API_KEY=

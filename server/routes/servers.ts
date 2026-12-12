@@ -4,9 +4,15 @@ import { AppDatabase, EmbyLibraryRow, EmbyServerRow } from '../db.js';
 import { encryptSecret } from '../crypto.js';
 import { AuthedRequest, requireAuth } from '../auth.js';
 import { authenticateEmbyByName, listEmbyUsersByApiKey, normalizeBaseUrl } from '../emby.js';
-import { refreshServerLibraries, syncAllServersForUser, syncEmbyServer } from '../sync.js';
+import {
+  getSyncingServerIds,
+  refreshServerLibraries,
+  syncAllServersForUser,
+  syncEmbyServer,
+} from '../sync.js';
+import { logger } from '../logger.js';
 
-function formatServerWithLibraries(database: AppDatabase, server: EmbyServerRow) {
+function formatServerWithLibraries(database: AppDatabase, server: EmbyServerRow, syncingSet: Set<number>) {
   const libraries = database.db
     .prepare('SELECT * FROM emby_libraries WHERE server_id = ? ORDER BY id ASC')
     .all(server.id) as unknown as EmbyLibraryRow[];
@@ -21,6 +27,7 @@ function formatServerWithLibraries(database: AppDatabase, server: EmbyServerRow)
     importHistory: server.import_history === 1,
     initialSyncDone: server.initial_sync_done === 1,
     enabled: server.enabled === 1,
+    syncing: syncingSet.has(server.id),
     lastSyncAt: server.last_sync_at,
     lastSyncStatus: server.last_sync_status,
     lastSyncError: server.last_sync_error,
@@ -40,15 +47,27 @@ export function createServersRouter(database: AppDatabase, config: AppConfig): R
   router.use(requireAuth);
 
   router.get('/', (req: AuthedRequest, res) => {
+    const syncingSet = new Set(getSyncingServerIds());
     const servers = database.db
       .prepare('SELECT * FROM emby_servers WHERE user_id = ? ORDER BY id ASC')
       .all(req.user!.id) as unknown as EmbyServerRow[];
     res.json({
-      servers: servers.map((s) => formatServerWithLibraries(database, s)),
+      servers: servers.map((s) => formatServerWithLibraries(database, s, syncingSet)),
     });
   });
 
-  // Optional advanced API Key mode: probe Emby users so the user MUST select a single target Emby user
+  router.get('/sync-status', (req: AuthedRequest, res) => {
+    const userServers = database.db
+      .prepare('SELECT id FROM emby_servers WHERE user_id = ?')
+      .all(req.user!.id) as Array<{ id: number }>;
+    const userServerIds = new Set(userServers.map((s) => s.id));
+    const syncingServerIds = getSyncingServerIds().filter((id) => userServerIds.has(id));
+    res.json({
+      syncing: syncingServerIds.length > 0,
+      syncingServerIds,
+    });
+  });
+
   router.post('/probe-api-key', async (req: AuthedRequest, res) => {
     try {
       const { baseUrl, apiKey } = req.body as { baseUrl?: string; apiKey?: string };
@@ -103,7 +122,7 @@ export function createServersRouter(database: AppDatabase, config: AppConfig): R
 
       if (authMode === 'api_key') {
         if (!apiKey || !embyUserId) {
-          res.status(400).json({ error: 'API Key 模式需要填写 API Key 并选择要同步的单个 Emby 用户' });
+          res.status(400).json({ error: 'EMBY API KEY 模式需要填写 API Key 并选择单个 Emby 用户' });
           return;
         }
         finalToken = apiKey.trim();
@@ -148,19 +167,21 @@ export function createServersRouter(database: AppDatabase, config: AppConfig): R
         .prepare('SELECT * FROM emby_servers WHERE id = ?')
         .get(serverId) as unknown as EmbyServerRow;
 
-      // Immediately fetch libraries so the user can see & toggle them right away
       await refreshServerLibraries(database, config, server);
+      logger.info('servers', `用户 ${req.user!.username} 添加了 Emby 服务器: ${finalName} (#${serverId})`);
 
-      // Start initial sync asynchronously so the request returns fast
+      // Run initial sync asynchronously in background (never blocks HTTP response!)
       void syncEmbyServer(database, config, serverId).catch((err) => {
-        console.error(`[servers] initial sync failed for server ${serverId}:`, err);
+        logger.error('servers', `后台首次同步失败 (#${serverId})`, err);
       });
 
       const fresh = database.db
         .prepare('SELECT * FROM emby_servers WHERE id = ?')
         .get(serverId) as unknown as EmbyServerRow;
 
-      res.status(201).json({ server: formatServerWithLibraries(database, fresh) });
+      res.status(201).json({
+        server: formatServerWithLibraries(database, fresh, new Set(getSyncingServerIds())),
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : '添加 Emby 服务器失败' });
     }
@@ -187,7 +208,7 @@ export function createServersRouter(database: AppDatabase, config: AppConfig): R
     const updated = database.db
       .prepare('SELECT * FROM emby_servers WHERE id = ?')
       .get(serverId) as unknown as EmbyServerRow;
-    res.json({ server: formatServerWithLibraries(database, updated) });
+    res.json({ server: formatServerWithLibraries(database, updated, new Set(getSyncingServerIds())) });
   });
 
   router.delete('/:id', (req: AuthedRequest, res) => {
@@ -207,6 +228,7 @@ export function createServersRouter(database: AppDatabase, config: AppConfig): R
         .run(req.user!.id, serverId);
     }
     database.db.prepare('DELETE FROM emby_servers WHERE id = ?').run(serverId);
+    logger.info('servers', `移除了 Emby 服务器: ${server.name} (#${serverId})`, { keepHistory });
     res.json({ ok: true });
   });
 
@@ -221,7 +243,7 @@ export function createServersRouter(database: AppDatabase, config: AppConfig): R
     }
     try {
       await refreshServerLibraries(database, config, server);
-      res.json({ server: formatServerWithLibraries(database, server) });
+      res.json({ server: formatServerWithLibraries(database, server, new Set(getSyncingServerIds())) });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : '刷新媒体库失败' });
     }
@@ -279,16 +301,39 @@ export function createServersRouter(database: AppDatabase, config: AppConfig): R
       res.status(404).json({ error: '服务器不存在' });
       return;
     }
-    const result = await syncEmbyServer(database, config, serverId);
-    const updated = database.db
-      .prepare('SELECT * FROM emby_servers WHERE id = ?')
-      .get(serverId) as unknown as EmbyServerRow;
-    res.json({ result, server: formatServerWithLibraries(database, updated) });
+
+    const fullScan = req.query.full === 'true';
+    const wait = req.query.wait === 'true';
+
+    if (wait) {
+      const result = await syncEmbyServer(database, config, serverId, { fullScan });
+      const updated = database.db
+        .prepare('SELECT * FROM emby_servers WHERE id = ?')
+        .get(serverId) as unknown as EmbyServerRow;
+      res.json({
+        result,
+        server: formatServerWithLibraries(database, updated, new Set(getSyncingServerIds())),
+      });
+      return;
+    }
+
+    void syncEmbyServer(database, config, serverId, { fullScan }).catch((err) => {
+      logger.error('servers', `手动后台同步失败 (#${serverId})`, err);
+    });
+    res.status(202).json({ started: true, syncing: true, serverId });
   });
 
   router.post('/sync-all', async (req: AuthedRequest, res) => {
-    const results = await syncAllServersForUser(database, config, req.user!.id);
-    res.json({ results });
+    const wait = req.query.wait === 'true';
+    if (wait) {
+      const results = await syncAllServersForUser(database, config, req.user!.id);
+      res.json({ results });
+      return;
+    }
+    void syncAllServersForUser(database, config, req.user!.id).catch((err) => {
+      logger.error('servers', `用户 ${req.user!.username} 手动全量同步失败`, err);
+    });
+    res.status(202).json({ started: true, syncing: true });
   });
 
   return router;

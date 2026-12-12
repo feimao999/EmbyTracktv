@@ -9,6 +9,7 @@ import {
   createSession,
   deleteSession,
   getActiveOidcProviders,
+  getGlobalSyncIntervalMinutes,
   getOidcCallbackUrl,
   getOidcProviderConfig,
   getUserCount,
@@ -18,9 +19,11 @@ import {
   requireAuth,
   saveOidcProviderConfig,
   SESSION_COOKIE_NAME,
+  setGlobalSyncIntervalMinutes,
   setSessionCookie,
   startOidcFlow,
 } from '../auth.js';
+import { logger } from '../logger.js';
 
 function serializeUser(user: UserRow) {
   return {
@@ -31,7 +34,6 @@ function serializeUser(user: UserRow) {
     avatarUrl: user.avatar_url,
     authProvider: user.auth_provider,
     isAdmin: user.is_admin === 1,
-    syncIntervalMinutes: user.sync_interval_minutes,
     createdAt: user.created_at,
   };
 }
@@ -41,6 +43,7 @@ function buildAdminSettingsPayload(database: AppDatabase, config: AppConfig) {
   const google = getOidcProviderConfig(database, config, 'google');
   return {
     localAuthEnabled: isLocalAuthEnabled(database, config),
+    syncIntervalMinutes: getGlobalSyncIntervalMinutes(database, config),
     publicUrl: config.publicUrl,
     authentik: {
       name: authentik.name,
@@ -63,7 +66,7 @@ function buildAdminSettingsPayload(database: AppDatabase, config: AppConfig) {
   };
 }
 
-export function createAuthRouter(database: AppDatabase, config: AppConfig): Router {
+export function createAuthRouter(database: AppDatabase, config: AppConfig, appVersion: string): Router {
   const router = Router();
 
   router.get('/providers', (_req, res) => {
@@ -71,6 +74,8 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
     const activeOidc = getActiveOidcProviders(database, config);
     const localAuthEnabled = isLocalAuthEnabled(database, config);
     res.json({
+      version: appVersion,
+      repoUrl: 'https://github.com/feimao999/EmbyTracktv',
       hasUsers,
       localAuthEnabled: !hasUsers && activeOidc.length === 0 ? true : localAuthEnabled,
       canRegisterAdmin: !hasUsers,
@@ -88,12 +93,13 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
       return;
     }
     res.json({
+      version: appVersion,
+      repoUrl: 'https://github.com/feimao999/EmbyTracktv',
       user: serializeUser(req.user),
       adminSettings: req.user.is_admin ? buildAdminSettingsPayload(database, config) : undefined,
     });
   });
 
-  // Initial admin registration ONLY when zero users exist
   router.post('/register', (req, res) => {
     try {
       const { username, password, displayName } = req.body as {
@@ -109,6 +115,7 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
       const user = registerInitialAdmin(database, config, username, password, displayName);
       const { token, expiresAt } = createSession(database, user.id);
       setSessionCookie(res, config, token, expiresAt);
+      logger.info('auth', `初始本地管理员注册成功: ${user.username}`);
       res.status(201).json({ user: serializeUser(user) });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '注册失败';
@@ -129,11 +136,13 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
     }
     const user = authenticateLocalUser(database, username, password);
     if (!user) {
+      logger.warn('auth', `本地登录失败: ${username}`);
       res.status(401).json({ error: '用户名或密码错误' });
       return;
     }
     const { token, expiresAt } = createSession(database, user.id);
     setSessionCookie(res, config, token, expiresAt);
+    logger.info('auth', `本地用户登录成功: ${user.username}`);
     res.json({ user: serializeUser(user) });
   });
 
@@ -145,28 +154,20 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
 
   router.patch('/preferences', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
-    const { displayName, syncIntervalMinutes } = req.body as {
-      displayName?: string;
-      syncIntervalMinutes?: number;
-    };
+    const { displayName } = req.body as { displayName?: string };
 
     const nextDisplayName =
       typeof displayName === 'string' && displayName.trim().length > 0
         ? displayName.trim().slice(0, 50)
         : user.display_name;
 
-    let nextInterval = user.sync_interval_minutes;
-    if (typeof syncIntervalMinutes === 'number' && Number.isFinite(syncIntervalMinutes)) {
-      nextInterval = Math.min(1440, Math.max(1, Math.round(syncIntervalMinutes)));
-    }
-
     database.db
       .prepare(`
         UPDATE users
-        SET display_name = ?, sync_interval_minutes = ?, updated_at = datetime('now')
+        SET display_name = ?, updated_at = datetime('now')
         WHERE id = ?
       `)
-      .run(nextDisplayName, nextInterval, user.id);
+      .run(nextDisplayName, user.id);
 
     const updated = database.db
       .prepare('SELECT * FROM users WHERE id = ?')
@@ -174,11 +175,11 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
     res.json({ user: serializeUser(updated) });
   });
 
-  // Admin: update OIDC providers & local auth toggle
   router.patch('/admin/settings', requireAdmin, (req: AuthedRequest, res) => {
     try {
-      const { localAuthEnabled, authentik, google } = req.body as {
+      const { localAuthEnabled, syncIntervalMinutes, authentik, google } = req.body as {
         localAuthEnabled?: boolean;
+        syncIntervalMinutes?: number;
         authentik?: {
           name?: string;
           issuer?: string;
@@ -201,6 +202,11 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
       }
       if (google) {
         saveOidcProviderConfig(database, config, 'google', google);
+      }
+
+      if (typeof syncIntervalMinutes === 'number' && Number.isFinite(syncIntervalMinutes)) {
+        const clamped = setGlobalSyncIntervalMinutes(database, syncIntervalMinutes);
+        logger.info('admin', `全站定时轮询间隔已更新为 ${clamped} 分钟`);
       }
 
       if (localAuthEnabled === false) {
@@ -228,11 +234,13 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
 
       res.json(buildAdminSettingsPayload(database, config));
     } catch (err) {
+      logger.warn('admin', '保存管理员设置失败', {
+        error: err instanceof Error ? err.message : String(err),
+      });
       res.status(400).json({ error: err instanceof Error ? err.message : '保存设置失败' });
     }
   });
 
-  // Admin: list users & grant/revoke admin role
   router.get('/admin/users', requireAdmin, (_req, res) => {
     const rows = database.db
       .prepare('SELECT * FROM users ORDER BY id ASC')
@@ -256,6 +264,12 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
       return;
     }
 
+    // Local admin role is permanent and cannot be revoked
+    if (!isAdmin && target.auth_provider === 'local') {
+      res.status(400).json({ error: '本地管理员权限不可撤销' });
+      return;
+    }
+
     if (!isAdmin && target.is_admin === 1) {
       const adminCount = (
         database.db.prepare('SELECT COUNT(*) as cnt FROM users WHERE is_admin = 1').get() as {
@@ -271,6 +285,8 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
     database.db
       .prepare("UPDATE users SET is_admin = ?, updated_at = datetime('now') WHERE id = ?")
       .run(isAdmin ? 1 : 0, targetId);
+
+    logger.info('admin', `用户 ${target.username} 管理员权限已修改为 ${isAdmin}`);
 
     const updated = database.db
       .prepare('SELECT * FROM users WHERE id = ?')
@@ -293,6 +309,7 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
       const authUrl = await startOidcFlow(config, provider);
       res.redirect(authUrl);
     } catch (err) {
+      logger.error('oidc', `启动 ${pid} OIDC 登录失败`, err);
       const msg = encodeURIComponent(err instanceof Error ? err.message : 'OIDC 初始化失败');
       res.redirect(`/?auth_error=${msg}`);
     }
@@ -311,6 +328,7 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
     }
     const { code, state, error, error_description } = req.query as Record<string, string | undefined>;
     if (error) {
+      logger.warn('oidc', `${pid} OIDC 回调返回错误: ${error_description || error}`);
       const msg = encodeURIComponent(error_description || error);
       res.redirect(`/?auth_error=${msg}`);
       return;
@@ -323,8 +341,10 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
       const user = await completeOidcFlow(database, config, provider, code, state);
       const { token, expiresAt } = createSession(database, user.id);
       setSessionCookie(res, config, token, expiresAt);
+      logger.info('oidc', `${pid} OIDC 登录成功: ${user.username}`);
       res.redirect('/');
     } catch (err) {
+      logger.error('oidc', `${pid} OIDC 回调处理失败`, err);
       const msg = encodeURIComponent(err instanceof Error ? err.message : 'OIDC 登录失败');
       res.redirect(`/?auth_error=${msg}`);
     }

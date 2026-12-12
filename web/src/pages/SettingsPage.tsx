@@ -1,6 +1,7 @@
 import { FormEvent, useCallback, useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  ExternalLink,
   Eye,
   EyeOff,
   LogOut,
@@ -24,14 +25,18 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 
 interface SettingsPageProps {
   user: UserProfile;
+  version: string;
+  repoUrl: string;
   adminSettings?: AdminSettings;
   onUserUpdated: (user: UserProfile) => void;
   onAdminUpdated: (s: AdminSettings) => void;
+  onSyncStarted: () => void;
   onDataChanged: () => void;
   onLogout: () => void;
 }
 
 type ThemeChoice = 'system' | 'light' | 'dark';
+type InlineMsg = { type: 'info' | 'error'; text: string } | null;
 
 function readThemeChoice(): ThemeChoice {
   try {
@@ -68,18 +73,36 @@ function buildEmbyUrl(protocol: 'http://' | 'https://', rawHost: string): string
   return `${protocol}${trimmed}`;
 }
 
+function InlineFeedback({ msg }: { msg: InlineMsg }) {
+  if (!msg) return null;
+  return (
+    <span className={`inline-feedback ${msg.type}`} role="status" aria-live="polite">
+      {msg.text}
+    </span>
+  );
+}
+
 export function SettingsPage({
   user,
+  version,
+  repoUrl,
   adminSettings,
   onUserUpdated,
   onAdminUpdated,
+  onSyncStarted,
   onDataChanged,
   onLogout,
 }: SettingsPageProps) {
   const [servers, setServers] = useState<EmbyServerInfo[]>([]);
   const [loadingServers, setLoadingServers] = useState(true);
-  const [syncingId, setSyncingId] = useState<number | null>(null);
-  const [feedback, setFeedback] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
+
+  // Scoped inline feedback messages right next to their respective actions
+  const [serversMsg, setServersMsg] = useState<InlineMsg>(null);
+  const [addServerMsg, setAddServerMsg] = useState<InlineMsg>(null);
+  const [prefsMsg, setPrefsMsg] = useState<InlineMsg>(null);
+  const [oidcMsg, setOidcMsg] = useState<InlineMsg>(null);
+  const [policyMsg, setPolicyMsg] = useState<InlineMsg>(null);
+  const [usersMsg, setUsersMsg] = useState<InlineMsg>(null);
 
   // Add Emby form
   const [authMode, setAuthMode] = useState<'user_token' | 'api_key'>('user_token');
@@ -100,15 +123,19 @@ export function SettingsPage({
   const [deleteTarget, setDeleteTarget] = useState<EmbyServerInfo | null>(null);
   const [keepHistoryOnDelete, setKeepHistoryOnDelete] = useState(true);
 
-  // User preferences
+  // Personal preferences
   const [displayName, setDisplayName] = useState(user.displayName);
-  const [syncInterval, setSyncInterval] = useState(String(user.syncIntervalMinutes));
   const [savingPrefs, setSavingPrefs] = useState(false);
   const [theme, setTheme] = useState<ThemeChoice>(readThemeChoice);
 
-  // Admin OIDC & users state
+  // Admin state
   const [adminUsers, setAdminUsers] = useState<UserProfile[]>([]);
-  const [savingAdmin, setSavingAdmin] = useState(false);
+  const [savingOidc, setSavingOidc] = useState(false);
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const [globalSyncInterval, setGlobalSyncInterval] = useState(
+    String(adminSettings?.syncIntervalMinutes ?? 60),
+  );
+
   const [authkEnabled, setAuthkEnabled] = useState(adminSettings?.authentik.enabled ?? false);
   const [authkAllowReg, setAuthkAllowReg] = useState(adminSettings?.authentik.allowRegister ?? true);
   const [authkName, setAuthkName] = useState(adminSettings?.authentik.name ?? 'Authentik');
@@ -124,6 +151,7 @@ export function SettingsPage({
 
   useEffect(() => {
     if (!adminSettings) return;
+    setGlobalSyncInterval(String(adminSettings.syncIntervalMinutes ?? 60));
     setAuthkEnabled(adminSettings.authentik.enabled);
     setAuthkAllowReg(adminSettings.authentik.allowRegister);
     setAuthkName(adminSettings.authentik.name);
@@ -181,7 +209,7 @@ export function SettingsPage({
   };
 
   const handleProbeApiKey = async () => {
-    setFeedback(null);
+    setAddServerMsg(null);
     setProbing(true);
     try {
       const fullUrl = buildEmbyUrl(protocol, hostInput);
@@ -189,9 +217,12 @@ export function SettingsPage({
       setProbedUsers(res.users);
       if (res.users.length > 0) setSelectedEmbyUserId(res.users[0].id);
       if (!serverAlias && res.serverName) setServerAlias(res.serverName);
-      setFeedback({ type: 'info', text: `连接成功，发现 ${res.users.length} 个 Emby 用户，请选择仅同步哪一个用户。` });
+      setAddServerMsg({
+        type: 'info',
+        text: `连接成功，发现 ${res.users.length} 个 Emby 用户，请选择仅同步哪一个用户。`,
+      });
     } catch (err) {
-      setFeedback({ type: 'error', text: err instanceof Error ? err.message : '验证失败' });
+      setAddServerMsg({ type: 'error', text: err instanceof Error ? err.message : '验证失败' });
     } finally {
       setProbing(false);
     }
@@ -199,7 +230,7 @@ export function SettingsPage({
 
   const handleAddServer = async (e: FormEvent) => {
     e.preventDefault();
-    setFeedback(null);
+    setAddServerMsg(null);
     setAddingServer(true);
     try {
       const fullUrl = buildEmbyUrl(protocol, hostInput);
@@ -231,35 +262,30 @@ export function SettingsPage({
       setApiKey('');
       setProbedUsers([]);
       setSelectedEmbyUserId('');
-      setFeedback({
+      setAddServerMsg({
         type: 'info',
-        text: 'Emby 服务器已添加，正在后台执行首次同步！你可以直接在下方勾选各媒体库的同步与显隐开关。',
+        text: '添加成功，已在后台开始首次同步（页面可正常浏览）！',
       });
       await loadServers();
-      onDataChanged();
+      onSyncStarted();
     } catch (err) {
-      setFeedback({ type: 'error', text: err instanceof Error ? err.message : '添加失败' });
+      setAddServerMsg({ type: 'error', text: err instanceof Error ? err.message : '添加失败' });
     } finally {
       setAddingServer(false);
     }
   };
 
-  const handleSyncServer = async (id: number) => {
-    setSyncingId(id);
-    setFeedback(null);
+  const handleSyncServer = async (id: number, full = false) => {
+    setServersMsg(null);
     try {
-      const res = await api.syncServer(id);
-      if (res.result.error) {
-        setFeedback({ type: 'error', text: `同步失败：${res.result.error}` });
-      } else {
-        setFeedback({ type: 'info', text: `同步完成，本次新增 ${res.result.eventsAdded} 条观影记录。` });
-      }
-      await loadServers();
-      onDataChanged();
+      await api.syncServer(id, full);
+      setServersMsg({
+        type: 'info',
+        text: full ? '已触发后台全量同步，完成后页面将自动刷新。' : '已触发后台增量同步，完成后页面将自动刷新。',
+      });
+      onSyncStarted();
     } catch (err) {
-      setFeedback({ type: 'error', text: err instanceof Error ? err.message : '同步失败' });
-    } finally {
-      setSyncingId(null);
+      setServersMsg({ type: 'error', text: err instanceof Error ? err.message : '同步触发失败' });
     }
   };
 
@@ -277,6 +303,7 @@ export function SettingsPage({
     if (!deleteTarget) return;
     await api.deleteServer(deleteTarget.id, keepHistoryOnDelete);
     setDeleteTarget(null);
+    setServersMsg({ type: 'info', text: '服务器已移除。' });
     await loadServers();
     onDataChanged();
   };
@@ -284,16 +311,13 @@ export function SettingsPage({
   const handleSavePrefs = async (e: FormEvent) => {
     e.preventDefault();
     setSavingPrefs(true);
-    setFeedback(null);
+    setPrefsMsg(null);
     try {
-      const res = await api.updatePreferences({
-        displayName,
-        syncIntervalMinutes: Number(syncInterval) || 5,
-      });
+      const res = await api.updatePreferences({ displayName });
       onUserUpdated(res.user);
-      setFeedback({ type: 'info', text: '个人设置已保存。' });
+      setPrefsMsg({ type: 'info', text: '个人设置已保存。' });
     } catch (err) {
-      setFeedback({ type: 'error', text: err instanceof Error ? err.message : '保存失败' });
+      setPrefsMsg({ type: 'error', text: err instanceof Error ? err.message : '保存失败' });
     } finally {
       setSavingPrefs(false);
     }
@@ -301,8 +325,8 @@ export function SettingsPage({
 
   const handleSaveOidc = async (e: FormEvent) => {
     e.preventDefault();
-    setSavingAdmin(true);
-    setFeedback(null);
+    setSavingOidc(true);
+    setOidcMsg(null);
     try {
       const updated = await api.updateAdminSettings({
         authentik: {
@@ -324,36 +348,56 @@ export function SettingsPage({
       setAuthkSecret('');
       setGoogleSecret('');
       onAdminUpdated(updated);
-      setFeedback({ type: 'info', text: 'Authentik / Google 登录配置已保存并立即生效！' });
+      setOidcMsg({ type: 'info', text: 'Authentik / Google 登录配置已保存并立即生效！' });
     } catch (err) {
-      setFeedback({ type: 'error', text: err instanceof Error ? err.message : '保存失败' });
+      setOidcMsg({ type: 'error', text: err instanceof Error ? err.message : '保存失败' });
     } finally {
-      setSavingAdmin(false);
+      setSavingOidc(false);
+    }
+  };
+
+  const handleSaveGlobalSync = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingPolicy(true);
+    setPolicyMsg(null);
+    try {
+      const mins = Number(globalSyncInterval);
+      if (!Number.isFinite(mins) || mins < 1 || mins > 1440) {
+        setPolicyMsg({ type: 'error', text: '请输入 1 ~ 1440 之间的分钟数' });
+        return;
+      }
+      const updated = await api.updateAdminSettings({ syncIntervalMinutes: mins });
+      onAdminUpdated(updated);
+      setPolicyMsg({ type: 'info', text: `全站定时轮询间隔已设为每 ${updated.syncIntervalMinutes} 分钟一次。` });
+    } catch (err) {
+      setPolicyMsg({ type: 'error', text: err instanceof Error ? err.message : '保存失败' });
+    } finally {
+      setSavingPolicy(false);
     }
   };
 
   const handleToggleLocalAuth = async (enabled: boolean) => {
-    setFeedback(null);
+    setPolicyMsg(null);
     try {
       const updated = await api.updateAdminSettings({ localAuthEnabled: enabled });
       onAdminUpdated(updated);
-      setFeedback({ type: 'info', text: enabled ? '已开启本地管理员登录。' : '已关闭本地管理员登录。' });
+      setPolicyMsg({ type: 'info', text: enabled ? '已开启本地管理员登录。' : '已关闭本地管理员登录。' });
     } catch (err) {
-      setFeedback({ type: 'error', text: err instanceof Error ? err.message : '切换失败' });
+      setPolicyMsg({ type: 'error', text: err instanceof Error ? err.message : '切换失败' });
     }
   };
 
   const handleToggleUserAdmin = async (u: UserProfile) => {
-    setFeedback(null);
+    setUsersMsg(null);
     try {
       await api.updateAdminUser(u.id, !u.isAdmin);
       await loadAdminUsers();
-      setFeedback({
+      setUsersMsg({
         type: 'info',
         text: !u.isAdmin ? `已将「${u.displayName}」设为管理员。` : `已取消「${u.displayName}」的管理员权限。`,
       });
     } catch (err) {
-      setFeedback({ type: 'error', text: err instanceof Error ? err.message : '操作失败' });
+      setUsersMsg({ type: 'error', text: err instanceof Error ? err.message : '操作失败' });
     }
   };
 
@@ -366,21 +410,14 @@ export function SettingsPage({
         </button>
       </div>
 
-      {feedback && (
-        <div
-          className={`alert ${feedback.type === 'error' ? 'alert-error' : 'alert-info'}`}
-          role="status"
-          aria-live="polite"
-        >
-          {feedback.text}
-        </div>
-      )}
-
       {/* Connected Emby servers */}
       <section className="form-stack">
-        <h2 className="section-title">
-          <Server size={18} /> 已绑定的 Emby 服务器（支持多台汇聚）
-        </h2>
+        <div className="section-header" style={{ marginBlockEnd: 0 }}>
+          <h2 className="section-title">
+            <Server size={18} /> 已绑定的 Emby 服务器（支持多台汇聚）
+          </h2>
+          <InlineFeedback msg={serversMsg} />
+        </div>
 
         {loadingServers ? (
           <div className="card muted">加载服务器列表...</div>
@@ -408,19 +445,27 @@ export function SettingsPage({
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={syncingId === srv.id}
-                    onClick={() => void handleSyncServer(srv.id)}
+                    onClick={() => void handleSyncServer(srv.id, false)}
                   >
-                    <RefreshCw size={14} className={syncingId === srv.id ? 'spin' : undefined} />
-                    <span>{syncingId === srv.id ? '同步中' : '立即同步'}</span>
+                    <RefreshCw size={14} />
+                    <span>增量同步</span>
                   </button>
                   <button
                     type="button"
                     className="btn btn-sm"
                     onClick={async () => {
-                      await api.refreshLibraries(srv.id);
-                      await loadServers();
-                      onDataChanged();
+                      setServersMsg(null);
+                      try {
+                        await api.refreshLibraries(srv.id);
+                        await loadServers();
+                        onDataChanged();
+                        setServersMsg({ type: 'info', text: `已刷新「${srv.name}」的媒体库列表。` });
+                      } catch (err) {
+                        setServersMsg({
+                          type: 'error',
+                          text: err instanceof Error ? err.message : '刷新媒体库失败',
+                        });
+                      }
                     }}
                   >
                     刷新媒体库
@@ -652,7 +697,7 @@ export function SettingsPage({
             <span>首次同步时导入 Emby 里已有的观影历史（按原播放日期还原；无日期的手动标记不会污染热力图）</span>
           </label>
 
-          <div>
+          <div className="action-row">
             <button
               type="submit"
               className="btn btn-primary"
@@ -661,6 +706,7 @@ export function SettingsPage({
               <CheckCircle2 size={16} />
               <span>{addingServer ? '正在连接并获取媒体库...' : '验证并添加 Emby 服务器'}</span>
             </button>
+            <InlineFeedback msg={addServerMsg} />
           </div>
         </form>
       </section>
@@ -671,29 +717,15 @@ export function SettingsPage({
           <Sliders size={18} /> 个人偏好设置
         </h2>
         <form onSubmit={handleSavePrefs} className="form-stack">
-          <div className="stats-two-col">
-            <div className="field">
-              <label htmlFor="pref-name">显示昵称</label>
-              <input
-                id="pref-name"
-                type="text"
-                className="input"
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="pref-interval">定时轮询间隔（分钟，1 ~ 1440）</label>
-              <input
-                id="pref-interval"
-                type="text"
-                inputMode="numeric"
-                pattern="[0-9]+"
-                className="input"
-                value={syncInterval}
-                onChange={(e) => setSyncInterval(e.target.value)}
-              />
-            </div>
+          <div className="field" style={{ maxInlineSize: '360px' }}>
+            <label htmlFor="pref-name">显示昵称</label>
+            <input
+              id="pref-name"
+              type="text"
+              className="input"
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+            />
           </div>
 
           <fieldset style={{ border: 'none', padding: 0, margin: 0 }}>
@@ -724,27 +756,68 @@ export function SettingsPage({
             </div>
           </fieldset>
 
-          <div>
+          <div className="action-row">
             <button type="submit" className="btn btn-primary" disabled={savingPrefs}>
               {savingPrefs ? '保存中...' : '保存个人设置'}
             </button>
+            <InlineFeedback msg={prefsMsg} />
           </div>
         </form>
       </section>
 
-      {/* Admin OIDC & Auth Management */}
+      {/* Admin Settings */}
       {user.isAdmin && adminSettings && (
         <>
+          {/* Global Sync Interval & Local Auth Policy */}
+          <section className="card">
+            <h2 className="section-title" style={{ marginBlockEnd: '0.75rem' }}>
+              <Shield size={18} /> 管理员设置 · 全站轮询与本地登录开关
+            </h2>
+
+            <form onSubmit={handleSaveGlobalSync} className="form-stack">
+              <div className="field" style={{ maxInlineSize: '360px' }}>
+                <label htmlFor="admin-sync-interval">全站定时轮询间隔（分钟，1 ~ 1440，默认 60 分钟）</label>
+                <input
+                  id="admin-sync-interval"
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]+"
+                  className="input"
+                  value={globalSyncInterval}
+                  onChange={(e) => setGlobalSyncInterval(e.target.value)}
+                />
+              </div>
+
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={adminSettings.localAuthEnabled}
+                  onChange={(e) => void handleToggleLocalAuth(e.target.checked)}
+                />
+                <span>
+                  允许本地管理员账号密码登录（把你的 Authentik/Google 账号在下方设为管理员后，即可安全关闭此项）
+                </span>
+              </label>
+
+              <div className="action-row">
+                <button type="submit" className="btn btn-primary" disabled={savingPolicy}>
+                  {savingPolicy ? '保存中...' : '保存轮询间隔'}
+                </button>
+                <InlineFeedback msg={policyMsg} />
+              </div>
+            </form>
+          </section>
+
+          {/* Admin OIDC Configuration */}
           <section className="card">
             <h2 className="section-title" style={{ marginBlockEnd: '0.6rem' }}>
               <Shield size={18} /> 管理员设置 · OIDC 登录与注册控制
             </h2>
             <p className="muted" style={{ margin: '0 0 1rem' }}>
-              仅管理员可见。保存后立即生效，无需重启 Docker 容器。普通用户只能通过此处启用的 Authentik 或 Google 登录。
+              仅管理员可见。保存后立即生效，无需重启容器。普通用户只能通过此处启用的 Authentik 或 Google 登录。
             </p>
 
             <form onSubmit={handleSaveOidc} className="form-stack" style={{ gap: '1.25rem' }}>
-              {/* Authentik OIDC block */}
               <div className="server-card">
                 <div className="server-card-head">
                   <strong>Authentik（通用 OIDC）</strong>
@@ -840,7 +913,6 @@ export function SettingsPage({
                 </div>
               </div>
 
-              {/* Google OIDC block */}
               <div className="server-card">
                 <div className="server-card-head">
                   <strong>Google 登录</strong>
@@ -901,33 +973,25 @@ export function SettingsPage({
                 </div>
               </div>
 
-              <div>
-                <button type="submit" className="btn btn-primary" disabled={savingAdmin}>
-                  {savingAdmin ? '保存中...' : '保存 Authentik / Google 登录配置'}
+              <div className="action-row">
+                <button type="submit" className="btn btn-primary" disabled={savingOidc}>
+                  {savingOidc ? '保存中...' : '保存 Authentik / Google 登录配置'}
                 </button>
+                <InlineFeedback msg={oidcMsg} />
               </div>
             </form>
-
-            <div className="divider">本地管理员兜底开关</div>
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={adminSettings.localAuthEnabled}
-                onChange={(e) => void handleToggleLocalAuth(e.target.checked)}
-              />
-              <span>
-                允许本地管理员账号密码登录（把你的 Authentik/Google 账号在下方设为管理员后，即可安全关闭此项）
-              </span>
-            </label>
           </section>
 
           {/* Admin User Roles Management */}
           <section className="card">
-            <h2 className="section-title" style={{ marginBlockEnd: '0.75rem' }}>
-              <Users size={18} /> 用户与管理员权限管理
-            </h2>
+            <div className="section-header" style={{ marginBlockEnd: '0.65rem' }}>
+              <h2 className="section-title">
+                <Users size={18} /> 用户与管理员权限管理
+              </h2>
+              <InlineFeedback msg={usersMsg} />
+            </div>
             <p className="muted" style={{ margin: '0 0 0.85rem' }}>
-              通过 Authentik 或 Google 新注册的账号默认为普通账户，你可以在此处手动将其提升为管理员。
+              通过 Authentik 或 Google 新注册的账号默认为普通账户，你可以在此处手动将其提升为管理员；本地管理员权限不可撤销。
             </p>
             <div className="lib-table">
               {adminUsers.map((u) => (
@@ -951,19 +1015,38 @@ export function SettingsPage({
                       </span>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${u.isAdmin ? '' : 'btn-primary'}`}
-                    onClick={() => void handleToggleUserAdmin(u)}
-                  >
-                    {u.isAdmin ? '取消管理员' : '设为管理员'}
-                  </button>
+                  {u.authProvider === 'local' ? (
+                    <span className="muted" style={{ fontSize: '0.8rem' }}>
+                      初始管理员（不可撤销）
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${u.isAdmin ? '' : 'btn-primary'}`}
+                      onClick={() => void handleToggleUserAdmin(u)}
+                    >
+                      {u.isAdmin ? '取消管理员' : '设为管理员'}
+                    </button>
+                  )}
                 </div>
               ))}
             </div>
           </section>
         </>
       )}
+
+      <footer style={{ textAlign: 'center', paddingBlock: '0.5rem 1rem' }}>
+        <a
+          href={`${repoUrl}/releases`}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="version-pill"
+          style={{ padding: '0.35rem 0.75rem', fontSize: '0.82rem' }}
+        >
+          <span>EmbyTracktv v{version} · 前往 GitHub 查看项目与版本更新</span>
+          <ExternalLink size={13} />
+        </a>
+      </footer>
 
       <ConfirmDialog
         open={Boolean(deleteTarget)}

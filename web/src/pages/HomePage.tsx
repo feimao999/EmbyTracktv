@@ -1,4 +1,4 @@
-import { Calendar, Clock, Film, Flame, PlayCircle, Plus, Tv } from 'lucide-react';
+import { Calendar, Clock, Film, Flame, PlayCircle, Plus, Sparkles, Tv } from 'lucide-react';
 import {
   DashboardData,
   formatDateTime,
@@ -38,7 +38,7 @@ export function HomePage({
     <div>
       {!hasServers && (
         <section className="card section" style={{ textAlign: 'center', paddingBlock: '2rem' }}>
-          <h2 style={{ margin: '0 0 0.5rem' }}>欢迎使用 EmbyLog</h2>
+          <h2 style={{ margin: '0 0 0.5rem' }}>欢迎使用 EmbyTracktv</h2>
           <p className="muted" style={{ maxInlineSize: '520px', margin: '0 auto 1.15rem' }}>
             还没有绑定 Emby 服务器。添加你的本地 Emby 或第二台外部 Emby 后，系统将按计划自动轮询同步你的观影历史和追更进度。
           </p>
@@ -90,7 +90,7 @@ export function HomePage({
           <h2 className="section-title">
             <PlayCircle size={18} /> 正在追更与继续观看
           </h2>
-          <span className="muted">已跨多台 Emby 自动去重合并</span>
+          <span className="muted">按最近观看倒序 · 已跨多台 Emby 自动去重</span>
         </div>
 
         {data.upNext.length === 0 ? (
@@ -113,6 +113,12 @@ export function HomePage({
                   : item.year
                     ? `${item.year} · 电影`
                     : '电影';
+              const badgeText =
+                item.kind === 'resume'
+                  ? item.progressPercent >= 1
+                    ? `继续 ${Math.round(item.progressPercent)}%`
+                    : epCode || '继续观看'
+                  : epCode || '下一集';
 
               return (
                 <article key={`${item.kind}-${item.id}`} className="media-card">
@@ -125,12 +131,8 @@ export function HomePage({
                         <span>{mainTitle}</span>
                       </div>
                     )}
-                    <span className="card-badge">
-                      {item.kind === 'resume'
-                        ? `继续 ${Math.round(item.progressPercent)}%`
-                        : epCode || '下一集'}
-                    </span>
-                    {item.kind === 'resume' && item.progressPercent > 0 && (
+                    <span className="card-badge">{badgeText}</span>
+                    {item.kind === 'resume' && item.progressPercent >= 1 && (
                       <div className="progress-track">
                         <div
                           className="progress-fill"
@@ -157,6 +159,49 @@ export function HomePage({
           </div>
         )}
       </section>
+
+      {data.latest && data.latest.length > 0 && (
+        <section className="section">
+          <div className="section-header">
+            <h2 className="section-title">
+              <Sparkles size={18} /> 最新入库
+            </h2>
+            <span className="muted">来自已显示的 Emby 媒体库</span>
+          </div>
+
+          <div className="poster-grid">
+            {data.latest.map((item) => (
+              <article key={`latest-${item.id}`} className="media-card">
+                <div className="poster-box">
+                  {item.posterUrl ? (
+                    <img src={item.posterUrl} alt={item.title} loading="lazy" />
+                  ) : (
+                    <div className="poster-fallback">
+                      {item.mediaType === 'movie' ? <Film size={24} /> : <Tv size={24} />}
+                      <span>{item.title}</span>
+                    </div>
+                  )}
+                  <span className="card-badge">
+                    {item.mediaType === 'movie' ? '电影' : '剧集'}
+                  </span>
+                </div>
+                <div className="media-card-body">
+                  <span className="media-title" title={item.title}>
+                    {item.title}
+                  </span>
+                  <span className="media-sub">
+                    {item.year ? `${item.year} · ` : ''}
+                    {item.libraryName}
+                  </span>
+                  <div className="media-meta-row">
+                    <span>{item.serverName}</span>
+                  </div>
+                </div>
+              </article>
+            ))}
+          </div>
+        </section>
+      )}
 
       <section className="section">
         <div className="section-header">

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AdminSettings,
   api,
@@ -18,6 +18,8 @@ export function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [adminSettings, setAdminSettings] = useState<AdminSettings | undefined>();
   const [providers, setProviders] = useState<AuthProvidersInfo | null>(null);
+  const [version, setVersion] = useState('1.2.0');
+  const [repoUrl, setRepoUrl] = useState('https://github.com/feimao999/EmbyTracktv');
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [tab, setTab] = useState<NavTab>('home');
@@ -25,6 +27,7 @@ export function App() {
   const [loadingDashboard, setLoadingDashboard] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [refreshSignal, setRefreshSignal] = useState(0);
+  const pollTimerRef = useRef<number | null>(null);
 
   const loadDashboard = useCallback(async () => {
     setLoadingDashboard(true);
@@ -34,6 +37,38 @@ export function App() {
     } finally {
       setLoadingDashboard(false);
     }
+  }, []);
+
+  const startSyncStatusPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) return;
+    setSyncing(true);
+    pollTimerRef.current = window.setInterval(async () => {
+      try {
+        const st = await api.getSyncStatus();
+        if (!st.syncing) {
+          if (pollTimerRef.current !== null) {
+            window.clearInterval(pollTimerRef.current);
+            pollTimerRef.current = null;
+          }
+          setSyncing(false);
+          setRefreshSignal((n) => n + 1);
+        }
+      } catch {
+        if (pollTimerRef.current !== null) {
+          window.clearInterval(pollTimerRef.current);
+          pollTimerRef.current = null;
+        }
+        setSyncing(false);
+      }
+    }, 1200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (pollTimerRef.current !== null) {
+        window.clearInterval(pollTimerRef.current);
+      }
+    };
   }, []);
 
   const bootstrap = useCallback(async () => {
@@ -48,10 +83,14 @@ export function App() {
       const [meRes, provRes] = await Promise.allSettled([api.getMe(), api.getProviders()]);
       if (provRes.status === 'fulfilled') {
         setProviders(provRes.value);
+        if (provRes.value.version) setVersion(provRes.value.version);
+        if (provRes.value.repoUrl) setRepoUrl(provRes.value.repoUrl);
       }
       if (meRes.status === 'fulfilled') {
         setUser(meRes.value.user);
         setAdminSettings(meRes.value.adminSettings);
+        if (meRes.value.version) setVersion(meRes.value.version);
+        if (meRes.value.repoUrl) setRepoUrl(meRes.value.repoUrl);
       }
     } finally {
       setBooting(false);
@@ -69,11 +108,10 @@ export function App() {
   }, [user, loadDashboard, refreshSignal]);
 
   const handleSyncAll = async () => {
-    setSyncing(true);
     try {
       await api.syncAll();
-      setRefreshSignal((n) => n + 1);
-    } finally {
+      startSyncStatusPolling();
+    } catch {
       setSyncing(false);
     }
   };
@@ -87,7 +125,7 @@ export function App() {
   };
 
   if (booting) {
-    return <div className="auth-page muted">正在启动 EmbyLog...</div>;
+    return <div className="auth-page muted">正在启动 EmbyTracktv...</div>;
   }
 
   if (!user) {
@@ -95,6 +133,8 @@ export function App() {
       <LoginPage
         providers={
           providers || {
+            version,
+            repoUrl,
             hasUsers: false,
             localAuthEnabled: true,
             canRegisterAdmin: true,
@@ -118,6 +158,8 @@ export function App() {
   return (
     <Layout
       user={user}
+      version={version}
+      repoUrl={repoUrl}
       activeTab={tab}
       onSelectTab={setTab}
       syncing={syncing}
@@ -150,9 +192,12 @@ export function App() {
       {tab === 'settings' && (
         <SettingsPage
           user={user}
+          version={version}
+          repoUrl={repoUrl}
           adminSettings={adminSettings}
           onUserUpdated={setUser}
           onAdminUpdated={setAdminSettings}
+          onSyncStarted={startSyncStatusPolling}
           onDataChanged={() => setRefreshSignal((n) => n + 1)}
           onLogout={() => void handleLogout()}
         />

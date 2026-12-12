@@ -47,6 +47,21 @@ export function isLocalAuthEnabled(database: AppDatabase, config: AppConfig): bo
   return config.allowLocalAuthEnv;
 }
 
+export function getGlobalSyncIntervalMinutes(database: AppDatabase, config: AppConfig): number {
+  const stored = database.getSetting('sync_interval_minutes');
+  if (stored !== null) {
+    const n = Number(stored);
+    if (Number.isFinite(n) && n >= 1) return Math.min(1440, Math.round(n));
+  }
+  return config.defaultSyncIntervalMinutes;
+}
+
+export function setGlobalSyncIntervalMinutes(database: AppDatabase, minutes: number): number {
+  const clamped = Math.min(1440, Math.max(1, Math.round(minutes)));
+  database.setSetting('sync_interval_minutes', String(clamped));
+  return clamped;
+}
+
 export function getUserCount(database: AppDatabase): number {
   const row = database.db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number };
   return row.cnt;

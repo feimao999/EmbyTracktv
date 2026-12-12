@@ -4,24 +4,56 @@ import express from 'express';
 import cookieParser from 'cookie-parser';
 import { loadConfig, AppConfig } from './config.js';
 import { AppDatabase } from './db.js';
-import { attachAuthMiddleware, getActiveOidcProviders } from './auth.js';
+import { attachAuthMiddleware, getActiveOidcProviders, getGlobalSyncIntervalMinutes } from './auth.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createServersRouter } from './routes/servers.js';
 import { createDashboardRouter } from './routes/dashboard.js';
 import { SyncScheduler } from './scheduler.js';
+import { logger } from './logger.js';
+
+function readAppVersion(): string {
+  try {
+    const pkgPath = path.resolve(process.cwd(), 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+    return pkg.version || '1.2.0';
+  } catch {
+    return '1.2.0';
+  }
+}
 
 export function createApp(database: AppDatabase, config: AppConfig) {
   const app = express();
+  const appVersion = readAppVersion();
+
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
   app.use(cookieParser());
   app.use(attachAuthMiddleware(database));
 
-  app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', time: new Date().toISOString() });
+  // Request logging for errors & slow calls (helps Dockge troubleshooting without noise)
+  app.use((req, res, next) => {
+    const start = Date.now();
+    res.on('finish', () => {
+      const ms = Date.now() - start;
+      if (res.statusCode >= 500) {
+        logger.error('http', `${req.method} ${req.originalUrl} -> ${res.statusCode} (${ms}ms)`);
+      } else if (ms >= 1500 && !req.originalUrl.includes('/image/')) {
+        logger.warn('http', `慢请求 ${req.method} ${req.originalUrl} -> ${res.statusCode} (${ms}ms)`);
+      }
+    });
+    next();
   });
 
-  app.use('/api/auth', createAuthRouter(database, config));
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      status: 'ok',
+      version: appVersion,
+      repoUrl: 'https://github.com/feimao999/EmbyTracktv',
+      time: new Date().toISOString(),
+    });
+  });
+
+  app.use('/api/auth', createAuthRouter(database, config, appVersion));
   app.use('/api/servers', createServersRouter(database, config));
   app.use('/api', createDashboardRouter(database, config));
 
@@ -48,19 +80,23 @@ const isDirectRun =
 if (isDirectRun) {
   const config = loadConfig();
   const database = new AppDatabase(config.dbPath);
+  const appVersion = readAppVersion();
   const app = createApp(database, config);
   const scheduler = new SyncScheduler(database, config);
   scheduler.start();
 
   const server = app.listen(config.port, config.host, () => {
-    console.log(`[EmbyLog] Listening on http://${config.host}:${config.port}`);
-    console.log(`[EmbyLog] Public URL: ${config.publicUrl}`);
-    console.log(
-      `[EmbyLog] OIDC providers: ${getActiveOidcProviders(database, config).map((p) => p.name).join(', ') || 'none (local admin auth active)'}`,
-    );
+    logger.info('boot', `EmbyTracktv v${appVersion} 已启动`, {
+      listen: `http://${config.host}:${config.port}`,
+      publicUrl: config.publicUrl,
+      syncIntervalMinutes: getGlobalSyncIntervalMinutes(database, config),
+      tmdbFallback: Boolean(config.tmdbApiKeyEnv),
+      oidcProviders: getActiveOidcProviders(database, config).map((p) => p.name),
+    });
   });
 
   const shutdown = () => {
+    logger.info('boot', '收到退出信号，正在安全关闭服务...');
     scheduler.stop();
     server.close(() => {
       database.close();
