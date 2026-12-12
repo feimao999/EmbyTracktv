@@ -9,7 +9,7 @@ interface LoginPageProps {
 }
 
 export function LoginPage({ providers, initialError, onAuthenticated }: LoginPageProps) {
-  const [mode, setMode] = useState<'login' | 'register'>(!providers.hasUsers ? 'register' : 'login');
+  const isInitialSetup = providers.canRegisterAdmin;
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -22,10 +22,9 @@ export function LoginPage({ providers, initialError, onAuthenticated }: LoginPag
     setError(null);
     setSubmitting(true);
     try {
-      const res =
-        mode === 'register'
-          ? await api.register(username, password, displayName || undefined)
-          : await api.login(username, password);
+      const res = isInitialSetup
+        ? await api.register(username, password, displayName || undefined)
+        : await api.login(username, password);
       onAuthenticated(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : '操作失败');
@@ -41,7 +40,7 @@ export function LoginPage({ providers, initialError, onAuthenticated }: LoginPag
           <span className="brand-mark" aria-hidden="true">
             <Film size={16} />
           </span>
-          <h1 style={{ margin: 0, fontSize: '1.35rem' }}>EmbyLog</h1>
+          <h1 style={{ margin: 0, fontSize: '1.35rem' }}>EmbyTracktv</h1>
         </div>
         <p className="muted" style={{ margin: '0 0 1.2rem' }}>
           自动聚合多台 Emby 服务器的每日观影记录与追更仪表盘
@@ -63,21 +62,23 @@ export function LoginPage({ providers, initialError, onAuthenticated }: LoginPag
                 style={{ textDecoration: 'none', inlineSize: '100%' }}
               >
                 <ShieldCheck size={17} />
-                <span>使用 {p.name} 登录（首次自动注册）</span>
+                <span>
+                  使用 {p.name} 登录{p.allowRegister ? ' / 注册' : ''}
+                </span>
               </a>
             ))}
           </div>
         )}
 
         {providers.oidcProviders.length > 0 && providers.localAuthEnabled && (
-          <div className="divider">或使用本地账号</div>
+          <div className="divider">或使用本地管理员登录</div>
         )}
 
         {providers.localAuthEnabled && (
-          <form onSubmit={handleSubmit} className="form-stack" aria-label="本地账号认证">
-            {!providers.hasUsers && (
+          <form onSubmit={handleSubmit} className="form-stack" aria-label="本地管理员认证">
+            {isInitialSetup && (
               <div className="alert alert-info">
-                首次启动：创建第一个账号将自动成为管理员，登录后台后可随时关闭本地登录并仅保留 Authentik / Google。
+                首次启动：请创建唯一的本地管理员兜底账号。登录后可在「设置」里配置 Authentik / Google 登录并授权管理员，随后可随时关闭本地登录。
               </div>
             )}
 
@@ -95,11 +96,11 @@ export function LoginPage({ providers, initialError, onAuthenticated }: LoginPag
                 spellCheck={false}
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="例如 richard"
+                placeholder="例如 admin"
               />
             </div>
 
-            {mode === 'register' && (
+            {isInitialSetup && (
               <div className="field">
                 <label htmlFor="auth-displayname">昵称（可选）</label>
                 <input
@@ -125,7 +126,7 @@ export function LoginPage({ providers, initialError, onAuthenticated }: LoginPag
                   className="input"
                   required
                   minLength={6}
-                  autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+                  autoComplete={isInitialSetup ? 'new-password' : 'current-password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="至少 6 位"
@@ -145,34 +146,15 @@ export function LoginPage({ providers, initialError, onAuthenticated }: LoginPag
             <button type="submit" className="btn btn-primary" disabled={submitting}>
               <KeyRound size={16} />
               <span>
-                {submitting
-                  ? '提交中...'
-                  : mode === 'register'
-                    ? !providers.hasUsers
-                      ? '创建管理员账号'
-                      : '注册账号'
-                    : '登录'}
+                {submitting ? '提交中...' : isInitialSetup ? '创建管理员账号' : '登录'}
               </span>
             </button>
-
-            {providers.hasUsers && providers.localRegisterEnabled && (
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  setError(null);
-                  setMode((m) => (m === 'login' ? 'register' : 'login'));
-                }}
-              >
-                {mode === 'login' ? '还没有账号？注册本地账号' : '已有账号？返回登录'}
-              </button>
-            )}
           </form>
         )}
 
         {!providers.localAuthEnabled && providers.oidcProviders.length === 0 && (
           <div className="alert alert-error">
-            当前既未配置 OIDC 也关闭了本地登录，请检查 Docker 环境变量配置。
+            当前既未启用 OIDC 也关闭了本地登录，请检查 Docker 环境变量配置。
           </div>
         )}
       </div>

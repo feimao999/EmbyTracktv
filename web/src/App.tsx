@@ -97,7 +97,7 @@ export function App() {
           providers || {
             hasUsers: false,
             localAuthEnabled: true,
-            localRegisterEnabled: true,
+            canRegisterAdmin: true,
             oidcProviders: [],
           }
         }

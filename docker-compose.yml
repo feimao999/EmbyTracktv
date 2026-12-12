@@ -5,10 +5,16 @@ services:
     restart: unless-stopped
     ports:
       - "${PORT:-3080}:3080"
-    env_file:
-      - .env
     environment:
-      - DATA_DIR=/app/data
       - TZ=${TZ:-Asia/Shanghai}
+      - DATA_DIR=/app/data
+      # 外部访问地址（使用 Authentik / Google 登录时请改为实际访问域名，末尾不加 /）
+      - PUBLIC_URL=${PUBLIC_URL:-http://localhost:3080}
+      # 默认轮询同步间隔（分钟）
+      - SYNC_INTERVAL_MINUTES=${SYNC_INTERVAL_MINUTES:-5}
+      # 本地管理员兜底登录开关（配好 OIDC 并授权管理员后，可在网页管理员设置里一键关闭）
+      - ALLOW_LOCAL_AUTH=${ALLOW_LOCAL_AUTH:-true}
+      # 可选：全局 TMDB API Key（默认优先用 Emby 自带海报/剧照，仅 Emby 缺图时用 TMDB 兜底）
+      - TMDB_API_KEY=${TMDB_API_KEY:-}
     volumes:
       - ./data:/app/data

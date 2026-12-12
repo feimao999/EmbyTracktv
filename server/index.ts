@@ -4,7 +4,7 @@ import express from 'express';
 import cookieParser from 'cookie-parser';
 import { loadConfig, AppConfig } from './config.js';
 import { AppDatabase } from './db.js';
-import { attachAuthMiddleware } from './auth.js';
+import { attachAuthMiddleware, getActiveOidcProviders } from './auth.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createServersRouter } from './routes/servers.js';
 import { createDashboardRouter } from './routes/dashboard.js';
@@ -56,7 +56,7 @@ if (isDirectRun) {
     console.log(`[EmbyLog] Listening on http://${config.host}:${config.port}`);
     console.log(`[EmbyLog] Public URL: ${config.publicUrl}`);
     console.log(
-      `[EmbyLog] OIDC providers: ${config.oidcProviders.map((p) => p.name).join(', ') || 'none (local auth active)'}`,
+      `[EmbyLog] OIDC providers: ${getActiveOidcProviders(database, config).map((p) => p.name).join(', ') || 'none (local admin auth active)'}`,
     );
   });
 

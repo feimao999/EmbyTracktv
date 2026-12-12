@@ -1,7 +1,6 @@
 import { Router } from 'express';
 import { AppConfig } from '../config.js';
 import { AppDatabase, UserRow } from '../db.js';
-import { encryptSecret } from '../crypto.js';
 import {
   authenticateLocalUser,
   AuthedRequest,
@@ -9,18 +8,21 @@ import {
   completeOidcFlow,
   createSession,
   deleteSession,
+  getActiveOidcProviders,
+  getOidcCallbackUrl,
+  getOidcProviderConfig,
   getUserCount,
   isLocalAuthEnabled,
-  isLocalRegisterEnabled,
-  registerLocalUser,
+  registerInitialAdmin,
   requireAdmin,
   requireAuth,
+  saveOidcProviderConfig,
   SESSION_COOKIE_NAME,
   setSessionCookie,
   startOidcFlow,
 } from '../auth.js';
 
-function serializeUser(user: UserRow, config: AppConfig) {
+function serializeUser(user: UserRow) {
   return {
     id: user.id,
     username: user.username,
@@ -30,8 +32,34 @@ function serializeUser(user: UserRow, config: AppConfig) {
     authProvider: user.auth_provider,
     isAdmin: user.is_admin === 1,
     syncIntervalMinutes: user.sync_interval_minutes,
-    hasUserTmdbKey: Boolean(user.tmdb_api_key_enc),
-    hasEnvTmdbKey: Boolean(config.tmdbApiKeyEnv),
+    createdAt: user.created_at,
+  };
+}
+
+function buildAdminSettingsPayload(database: AppDatabase, config: AppConfig) {
+  const authentik = getOidcProviderConfig(database, config, 'authentik');
+  const google = getOidcProviderConfig(database, config, 'google');
+  return {
+    localAuthEnabled: isLocalAuthEnabled(database, config),
+    publicUrl: config.publicUrl,
+    authentik: {
+      name: authentik.name,
+      issuer: authentik.issuer,
+      clientId: authentik.clientId,
+      hasClientSecret: Boolean(authentik.clientSecret),
+      scopes: authentik.scopes,
+      enabled: authentik.enabled,
+      allowRegister: authentik.allowRegister,
+      callbackUrl: getOidcCallbackUrl(config, 'authentik'),
+    },
+    google: {
+      name: google.name,
+      clientId: google.clientId,
+      hasClientSecret: Boolean(google.clientSecret),
+      enabled: google.enabled,
+      allowRegister: google.allowRegister,
+      callbackUrl: getOidcCallbackUrl(config, 'google'),
+    },
   };
 }
 
@@ -40,13 +68,17 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
 
   router.get('/providers', (_req, res) => {
     const hasUsers = getUserCount(database) > 0;
+    const activeOidc = getActiveOidcProviders(database, config);
     const localAuthEnabled = isLocalAuthEnabled(database, config);
-    const localRegisterEnabled = isLocalRegisterEnabled(database, config);
     res.json({
       hasUsers,
-      localAuthEnabled: !hasUsers && config.oidcProviders.length === 0 ? true : localAuthEnabled,
-      localRegisterEnabled: !hasUsers ? true : localAuthEnabled && localRegisterEnabled,
-      oidcProviders: config.oidcProviders.map((p) => ({ id: p.id, name: p.name })),
+      localAuthEnabled: !hasUsers && activeOidc.length === 0 ? true : localAuthEnabled,
+      canRegisterAdmin: !hasUsers,
+      oidcProviders: activeOidc.map((p) => ({
+        id: p.id,
+        name: p.name,
+        allowRegister: p.allowRegister,
+      })),
     });
   });
 
@@ -56,28 +88,14 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
       return;
     }
     res.json({
-      user: serializeUser(req.user, config),
-      adminSettings: req.user.is_admin
-        ? {
-            localAuthEnabled: isLocalAuthEnabled(database, config),
-            localRegisterEnabled: isLocalRegisterEnabled(database, config),
-            oidcProvidersCount: config.oidcProviders.length,
-          }
-        : undefined,
+      user: serializeUser(req.user),
+      adminSettings: req.user.is_admin ? buildAdminSettingsPayload(database, config) : undefined,
     });
   });
 
+  // Initial admin registration ONLY when zero users exist
   router.post('/register', (req, res) => {
     try {
-      const hasUsers = getUserCount(database) > 0;
-      const localEnabled = isLocalAuthEnabled(database, config);
-      const regEnabled = isLocalRegisterEnabled(database, config);
-
-      if (hasUsers && (!localEnabled || !regEnabled)) {
-        res.status(403).json({ error: '管理员已关闭本地账号注册，请使用 OIDC 登录' });
-        return;
-      }
-
       const { username, password, displayName } = req.body as {
         username?: string;
         password?: string;
@@ -88,18 +106,20 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
         return;
       }
 
-      const user = registerLocalUser(database, config, username, password, displayName);
+      const user = registerInitialAdmin(database, config, username, password, displayName);
       const { token, expiresAt } = createSession(database, user.id);
       setSessionCookie(res, config, token, expiresAt);
-      res.status(201).json({ user: serializeUser(user, config) });
+      res.status(201).json({ user: serializeUser(user) });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : '注册失败' });
+      const msg = err instanceof Error ? err.message : '注册失败';
+      const status = msg.includes('已存在管理员') ? 403 : 400;
+      res.status(status).json({ error: msg });
     }
   });
 
   router.post('/login', (req, res) => {
     if (!isLocalAuthEnabled(database, config)) {
-      res.status(403).json({ error: '本地密码登录已关闭，请使用 Authentik / Google 登录' });
+      res.status(403).json({ error: '本地管理员登录已关闭，请使用 Authentik / Google 登录' });
       return;
     }
     const { username, password } = req.body as { username?: string; password?: string };
@@ -114,7 +134,7 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
     }
     const { token, expiresAt } = createSession(database, user.id);
     setSessionCookie(res, config, token, expiresAt);
-    res.json({ user: serializeUser(user, config) });
+    res.json({ user: serializeUser(user) });
   });
 
   router.post('/logout', (req, res) => {
@@ -125,11 +145,9 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
 
   router.patch('/preferences', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
-    const { displayName, syncIntervalMinutes, tmdbApiKey, clearTmdbKey } = req.body as {
+    const { displayName, syncIntervalMinutes } = req.body as {
       displayName?: string;
       syncIntervalMinutes?: number;
-      tmdbApiKey?: string;
-      clearTmdbKey?: boolean;
     };
 
     const nextDisplayName =
@@ -142,58 +160,133 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
       nextInterval = Math.min(1440, Math.max(1, Math.round(syncIntervalMinutes)));
     }
 
-    let nextTmdbEnc = user.tmdb_api_key_enc;
-    if (clearTmdbKey) {
-      nextTmdbEnc = null;
-    } else if (typeof tmdbApiKey === 'string' && tmdbApiKey.trim().length > 0) {
-      nextTmdbEnc = encryptSecret(tmdbApiKey.trim(), config.appSecret);
-    }
-
     database.db
       .prepare(`
         UPDATE users
-        SET display_name = ?, sync_interval_minutes = ?, tmdb_api_key_enc = ?, updated_at = datetime('now')
+        SET display_name = ?, sync_interval_minutes = ?, updated_at = datetime('now')
         WHERE id = ?
       `)
-      .run(nextDisplayName, nextInterval, nextTmdbEnc, user.id);
+      .run(nextDisplayName, nextInterval, user.id);
 
     const updated = database.db
       .prepare('SELECT * FROM users WHERE id = ?')
       .get(user.id) as unknown as UserRow;
-    res.json({ user: serializeUser(updated, config) });
+    res.json({ user: serializeUser(updated) });
   });
 
+  // Admin: update OIDC providers & local auth toggle
   router.patch('/admin/settings', requireAdmin, (req: AuthedRequest, res) => {
-    const { localAuthEnabled, localRegisterEnabled } = req.body as {
-      localAuthEnabled?: boolean;
-      localRegisterEnabled?: boolean;
-    };
+    try {
+      const { localAuthEnabled, authentik, google } = req.body as {
+        localAuthEnabled?: boolean;
+        authentik?: {
+          name?: string;
+          issuer?: string;
+          clientId?: string;
+          clientSecret?: string;
+          scopes?: string;
+          enabled?: boolean;
+          allowRegister?: boolean;
+        };
+        google?: {
+          clientId?: string;
+          clientSecret?: string;
+          enabled?: boolean;
+          allowRegister?: boolean;
+        };
+      };
 
-    if (localAuthEnabled === false && config.oidcProviders.length === 0) {
-      res.status(400).json({
-        error: '尚未通过环境变量配置 Authentik 或 Google OIDC，无法关闭本地登录',
-      });
+      if (authentik) {
+        saveOidcProviderConfig(database, config, 'authentik', authentik);
+      }
+      if (google) {
+        saveOidcProviderConfig(database, config, 'google', google);
+      }
+
+      if (localAuthEnabled === false) {
+        const activeOidc = getActiveOidcProviders(database, config);
+        if (activeOidc.length === 0) {
+          res.status(400).json({
+            error: '请先配置并启用至少一个 OIDC 登录方式（Authentik 或 Google），再关闭本地管理员登录',
+          });
+          return;
+        }
+        const oidcAdmin = database.db
+          .prepare("SELECT id FROM users WHERE auth_provider != 'local' AND is_admin = 1 LIMIT 1")
+          .get();
+        if (!oidcAdmin) {
+          res.status(400).json({
+            error: '请先在下方用户列表中将至少一个 Authentik / Google 账号授权为管理员，防止关闭本地登录后锁死后台',
+          });
+          return;
+        }
+      }
+
+      if (typeof localAuthEnabled === 'boolean') {
+        database.setSetting('local_auth_enabled', String(localAuthEnabled));
+      }
+
+      res.json(buildAdminSettingsPayload(database, config));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '保存设置失败' });
+    }
+  });
+
+  // Admin: list users & grant/revoke admin role
+  router.get('/admin/users', requireAdmin, (_req, res) => {
+    const rows = database.db
+      .prepare('SELECT * FROM users ORDER BY id ASC')
+      .all() as unknown as UserRow[];
+    res.json({ users: rows.map(serializeUser) });
+  });
+
+  router.patch('/admin/users/:id', requireAdmin, (req: AuthedRequest, res) => {
+    const targetId = Number(req.params.id);
+    const { isAdmin } = req.body as { isAdmin?: boolean };
+    if (typeof isAdmin !== 'boolean') {
+      res.status(400).json({ error: '缺少 isAdmin 参数' });
       return;
     }
 
-    if (typeof localAuthEnabled === 'boolean') {
-      database.setSetting('local_auth_enabled', String(localAuthEnabled));
-    }
-    if (typeof localRegisterEnabled === 'boolean') {
-      database.setSetting('local_register_enabled', String(localRegisterEnabled));
+    const target = database.db
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .get(targetId) as unknown as UserRow | undefined;
+    if (!target) {
+      res.status(404).json({ error: '用户不存在' });
+      return;
     }
 
-    res.json({
-      localAuthEnabled: isLocalAuthEnabled(database, config),
-      localRegisterEnabled: isLocalRegisterEnabled(database, config),
-      oidcProvidersCount: config.oidcProviders.length,
-    });
+    if (!isAdmin && target.is_admin === 1) {
+      const adminCount = (
+        database.db.prepare('SELECT COUNT(*) as cnt FROM users WHERE is_admin = 1').get() as {
+          cnt: number;
+        }
+      ).cnt;
+      if (adminCount <= 1) {
+        res.status(400).json({ error: '系统至少需要保留一位管理员' });
+        return;
+      }
+    }
+
+    database.db
+      .prepare("UPDATE users SET is_admin = ?, updated_at = datetime('now') WHERE id = ?")
+      .run(isAdmin ? 1 : 0, targetId);
+
+    const updated = database.db
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .get(targetId) as unknown as UserRow;
+    res.json({ user: serializeUser(updated) });
   });
 
   router.get('/oidc/:provider/start', async (req, res) => {
-    const provider = config.oidcProviders.find((p) => p.id === req.params.provider);
+    const pid = req.params.provider;
+    if (pid !== 'authentik' && pid !== 'google') {
+      res.status(404).send('不支持的 OIDC 登录方式');
+      return;
+    }
+    const provider = getActiveOidcProviders(database, config).find((p) => p.id === pid);
     if (!provider) {
-      res.status(404).send('该 OIDC 登录方式未配置');
+      res.status(404).send('该 OIDC 登录方式未启用');
       return;
     }
     try {
@@ -206,9 +299,14 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig): Rout
   });
 
   router.get('/oidc/:provider/callback', async (req, res) => {
-    const provider = config.oidcProviders.find((p) => p.id === req.params.provider);
+    const pid = req.params.provider;
+    if (pid !== 'authentik' && pid !== 'google') {
+      res.status(404).send('不支持的 OIDC 登录方式');
+      return;
+    }
+    const provider = getActiveOidcProviders(database, config).find((p) => p.id === pid);
     if (!provider) {
-      res.status(404).send('该 OIDC 登录方式未配置');
+      res.status(404).send('该 OIDC 登录方式未启用');
       return;
     }
     const { code, state, error, error_description } = req.query as Record<string, string | undefined>;

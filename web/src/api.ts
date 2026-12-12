@@ -7,21 +7,41 @@ export interface UserProfile {
   authProvider: string;
   isAdmin: boolean;
   syncIntervalMinutes: number;
-  hasUserTmdbKey: boolean;
-  hasEnvTmdbKey: boolean;
+  createdAt?: string;
+}
+
+export interface AdminOidcAuthentik {
+  name: string;
+  issuer: string;
+  clientId: string;
+  hasClientSecret: boolean;
+  scopes: string;
+  enabled: boolean;
+  allowRegister: boolean;
+  callbackUrl: string;
+}
+
+export interface AdminOidcGoogle {
+  name: string;
+  clientId: string;
+  hasClientSecret: boolean;
+  enabled: boolean;
+  allowRegister: boolean;
+  callbackUrl: string;
 }
 
 export interface AdminSettings {
   localAuthEnabled: boolean;
-  localRegisterEnabled: boolean;
-  oidcProvidersCount: number;
+  publicUrl: string;
+  authentik: AdminOidcAuthentik;
+  google: AdminOidcGoogle;
 }
 
 export interface AuthProvidersInfo {
   hasUsers: boolean;
   localAuthEnabled: boolean;
-  localRegisterEnabled: boolean;
-  oidcProviders: Array<{ id: 'authentik' | 'google'; name: string }>;
+  canRegisterAdmin: boolean;
+  oidcProviders: Array<{ id: 'authentik' | 'google'; name: string; allowRegister: boolean }>;
 }
 
 export interface LibraryInfo {
@@ -69,6 +89,7 @@ export interface UpNextItem {
   year: number | null;
   runtimeMinutes: number;
   posterUrl: string | null;
+  backdropUrl?: string | null;
 }
 
 export interface WatchEventItem {
@@ -88,6 +109,7 @@ export interface WatchEventItem {
   episodeNumber: number | null;
   year: number | null;
   posterUrl: string | null;
+  backdropUrl: string | null;
 }
 
 export interface HeatmapPoint {
@@ -125,6 +147,7 @@ export interface HistoryResponse {
   page: number;
   limit: number;
   items: WatchEventItem[];
+  calendarCounts: HeatmapPoint[];
   libraries: LibraryInfo[];
 }
 
@@ -168,6 +191,11 @@ export function formatEpisodeCode(season: number | null, episode: number | null)
   const s = String(season ?? 0).padStart(2, '0');
   const e = String(episode ?? 0).padStart(2, '0');
   return `S${s}E${e}`;
+}
+
+export function formatEpisodeCn(season: number | null, episode: number | null): string {
+  if (season === null && episode === null) return '';
+  return `第${season ?? 0}季 · 第${episode ?? 0}集`;
 }
 
 export function formatTimeShort(iso: string): string {
@@ -232,20 +260,25 @@ export const api = {
       body: JSON.stringify({ username, password, displayName }),
     }),
   logout: () => apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
-  updatePreferences: (payload: {
-    displayName?: string;
-    syncIntervalMinutes?: number;
-    tmdbApiKey?: string;
-    clearTmdbKey?: boolean;
-  }) =>
+  updatePreferences: (payload: { displayName?: string; syncIntervalMinutes?: number }) =>
     apiFetch<{ user: UserProfile }>('/api/auth/preferences', {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
-  updateAdminSettings: (payload: { localAuthEnabled?: boolean; localRegisterEnabled?: boolean }) =>
+  updateAdminSettings: (payload: {
+    localAuthEnabled?: boolean;
+    authentik?: Partial<AdminOidcAuthentik> & { clientSecret?: string };
+    google?: Partial<AdminOidcGoogle> & { clientSecret?: string };
+  }) =>
     apiFetch<AdminSettings>('/api/auth/admin/settings', {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+  getAdminUsers: () => apiFetch<{ users: UserProfile[] }>('/api/auth/admin/users'),
+  updateAdminUser: (id: number, isAdmin: boolean) =>
+    apiFetch<{ user: UserProfile }>(`/api/auth/admin/users/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ isAdmin }),
     }),
 
   getServers: () => apiFetch<{ servers: EmbyServerInfo[] }>('/api/servers'),
@@ -286,12 +319,12 @@ export const api = {
       { method: 'POST' },
     ),
 
-  getDashboard: () =>
-    apiFetch<DashboardData>(`/api/dashboard?tzOffset=${getLocalTzOffset()}`),
+  getDashboard: () => apiFetch<DashboardData>(`/api/dashboard?tzOffset=${getLocalTzOffset()}`),
   getHistory: (params: {
     q?: string;
     type?: string;
     serverId?: string;
+    date?: string;
     includeUndated?: boolean;
     page?: number;
   }) => {
@@ -299,12 +332,12 @@ export const api = {
     if (params.q) sp.set('q', params.q);
     if (params.type && params.type !== 'all') sp.set('type', params.type);
     if (params.serverId) sp.set('serverId', params.serverId);
+    if (params.date) sp.set('date', params.date);
     if (params.includeUndated) sp.set('includeUndated', 'true');
     if (params.page) sp.set('page', String(params.page));
     return apiFetch<HistoryResponse>(`/api/history?${sp.toString()}`);
   },
-  deleteHistory: (id: number) =>
-    apiFetch<{ ok: boolean }>(`/api/history/${id}`, { method: 'DELETE' }),
+  deleteHistory: (id: number) => apiFetch<{ ok: boolean }>(`/api/history/${id}`, { method: 'DELETE' }),
   getStats: (year: string) =>
     apiFetch<StatsResponse>(`/api/stats?year=${encodeURIComponent(year)}&tzOffset=${getLocalTzOffset()}`),
 };

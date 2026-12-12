@@ -78,42 +78,78 @@ function getDeduplicatedUpNext(database: AppDatabase, userId: number) {
              m.series_canonical_key as seriesCanonicalKey,
              m.media_type as mediaType, m.title, m.series_title as seriesTitle,
              m.season_number as seasonNumber, m.episode_number as episodeNumber,
-             m.year, m.runtime_minutes as runtimeMinutes, m.poster_path as posterPath
+             m.year, m.runtime_minutes as runtimeMinutes,
+             m.poster_path as posterPath, m.backdrop_path as backdropPath
       FROM up_next_items u
       JOIN emby_servers es ON es.id = u.server_id
       JOIN emby_libraries el ON el.id = u.library_db_id
       JOIN media_items m ON m.id = u.media_item_id
       WHERE u.user_id = ? AND el.is_visible = 1 AND el.sync_enabled = 1
-      ORDER BY CASE WHEN u.kind = 'resume' THEN 0 ELSE 1 END ASC,
-               u.last_activity_at DESC, u.sort_order ASC
     `)
     .all(userId) as Array<Record<string, unknown>>;
 
-  // Gather all media_item_ids already watched across ALL servers for this user
-  const watchedMediaIds = new Set<number>(
-    (
-      database.db
-        .prepare('SELECT DISTINCT media_item_id FROM watch_events WHERE user_id = ? AND deleted_at IS NULL')
-        .all(userId) as Array<{ media_item_id: number }>
-    ).map((r) => r.media_item_id),
-  );
+  // Gather all media_item_ids already watched across ALL servers + latest watch timestamp per series
+  const watchedMediaIds = new Set<number>();
+  const latestSeriesWatchMs = new Map<string, number>();
 
-  // Deduplicate across multiple Emby servers by seriesCanonicalKey (for episodes) or canonicalKey (for movies)
+  const watchRows = database.db
+    .prepare(`
+      SELECT we.media_item_id as mediaId, we.watched_at as watchedAt, we.date_known as dateKnown,
+             m.series_canonical_key as seriesKey, m.canonical_key as canonicalKey
+      FROM watch_events we
+      JOIN media_items m ON m.id = we.media_item_id
+      WHERE we.user_id = ? AND we.deleted_at IS NULL
+    `)
+    .all(userId) as Array<{
+    mediaId: number;
+    watchedAt: string;
+    dateKnown: number;
+    seriesKey: string | null;
+    canonicalKey: string;
+  }>;
+
+  for (const w of watchRows) {
+    watchedMediaIds.add(w.mediaId);
+    if (w.dateKnown === 1) {
+      const ms = Date.parse(w.watchedAt);
+      if (!Number.isNaN(ms)) {
+        const gKey = w.seriesKey || w.canonicalKey;
+        const prev = latestSeriesWatchMs.get(gKey) ?? 0;
+        if (ms > prev) latestSeriesWatchMs.set(gKey, ms);
+      }
+    }
+  }
+
+  // Sort by true most-recent activity (Resume LastPlayedDate OR latest watched episode of that series) DESC
+  const scored = rows.map((row) => {
+    const groupKey = String(row.seriesCanonicalKey || row.canonicalKey);
+    const directMs = row.lastActivityAt ? Date.parse(String(row.lastActivityAt)) : 0;
+    const seriesMs = latestSeriesWatchMs.get(groupKey) ?? 0;
+    const effectiveMs = Math.max(Number.isNaN(directMs) ? 0 : directMs, seriesMs);
+    return { row, groupKey, effectiveMs };
+  });
+
+  scored.sort((a, b) => {
+    if (b.effectiveMs !== a.effectiveMs) return b.effectiveMs - a.effectiveMs;
+    if (a.row.kind !== b.row.kind) return a.row.kind === 'resume' ? -1 : 1;
+    return Number(a.row.sortOrder) - Number(b.row.sortOrder);
+  });
+
   const seenGroup = new Set<string>();
   const result: Array<Record<string, unknown>> = [];
 
-  for (const row of rows) {
+  for (const { row, groupKey } of scored) {
     const mediaId = Number(row.mediaId);
     // If an episode is listed as "next_up" on Server A, but user already finished watching it on Server B, skip it!
     if (row.kind === 'next_up' && watchedMediaIds.has(mediaId)) {
       continue;
     }
-    const groupKey = String(row.seriesCanonicalKey || row.canonicalKey);
     if (seenGroup.has(groupKey)) continue;
     seenGroup.add(groupKey);
     result.push({
       ...row,
       posterUrl: row.posterPath ? `/api/posters/${row.posterPath}` : null,
+      backdropUrl: row.backdropPath ? `/api/posters/${row.backdropPath}` : null,
     });
     if (result.length >= 24) break;
   }
@@ -209,7 +245,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
                we.library_name as libraryName, we.source,
                m.media_type as mediaType, m.title, m.series_title as seriesTitle,
                m.season_number as seasonNumber, m.episode_number as episodeNumber,
-               m.year, m.poster_path as posterPath
+               m.year, m.poster_path as posterPath, m.backdrop_path as backdropPath
         FROM watch_events we
         LEFT JOIN emby_libraries el ON el.id = we.library_db_id
         JOIN media_items m ON m.id = we.media_item_id
@@ -224,6 +260,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
           ...row,
           localDate: toLocalDayKey(String(row.watchedAt), tzOffset),
           posterUrl: row.posterPath ? `/api/posters/${row.posterPath}` : null,
+          backdropUrl: row.backdropPath ? `/api/posters/${row.backdropPath}` : null,
         };
       });
 
@@ -261,9 +298,10 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
     const q = String(req.query.q || '').trim();
     const type = String(req.query.type || 'all');
     const serverId = req.query.serverId ? Number(req.query.serverId) : null;
+    const dateFilter = String(req.query.date || '').trim();
     const includeUndated = req.query.includeUndated === 'true';
     const page = Math.max(1, Number(req.query.page || 1));
-    const limit = Math.min(100, Math.max(10, Number(req.query.limit || 40)));
+    const limit = Math.min(100, Math.max(10, Number(req.query.limit || 48)));
     const offset = (page - 1) * limit;
 
     const conditions = [
@@ -273,7 +311,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
     ];
     const params: (string | number)[] = [userId];
 
-    if (!includeUndated) {
+    if (!includeUndated || dateFilter) {
       conditions.push('we.date_known = 1');
     }
     if (type === 'movie' || type === 'episode') {
@@ -290,7 +328,41 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       params.push(like, like);
     }
 
-    const whereSql = conditions.join(' AND ');
+    const baseWhereSql = conditions.join(' AND ');
+
+    // Build calendar counts across all matching dated rows (for the weekly date strip!)
+    const calRows = database.db
+      .prepare(`
+        SELECT we.watched_at as watchedAt, we.runtime_minutes as runtimeMinutes
+        FROM watch_events we
+        LEFT JOIN emby_libraries el ON el.id = we.library_db_id
+        JOIN media_items m ON m.id = we.media_item_id
+        WHERE ${baseWhereSql} AND we.date_known = 1
+      `)
+      .all(...params) as Array<{ watchedAt: string; runtimeMinutes: number }>;
+
+    const calendarMap = new Map<string, { count: number; minutes: number }>();
+    for (const cr of calRows) {
+      const dk = toLocalDayKey(cr.watchedAt, tzOffset);
+      const cur = calendarMap.get(dk) || { count: 0, minutes: 0 };
+      cur.count++;
+      cur.minutes += cr.runtimeMinutes || 0;
+      calendarMap.set(dk, cur);
+    }
+    const calendarCounts = Array.from(calendarMap.entries())
+      .map(([date, info]) => ({ date, count: info.count, minutes: info.minutes }))
+      .sort((a, b) => a.date.localeCompare(b.date));
+
+    // Apply optional single-day filter (computed in user's timezone)
+    let whereSql = baseWhereSql;
+    const itemParams = [...params];
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dateFilter)) {
+      const [yy, mm, dd] = dateFilter.split('-').map(Number);
+      const startUtcMs = Date.UTC(yy, mm - 1, dd, 0, 0, 0) - tzOffset * 60_000;
+      const endUtcMs = startUtcMs + 24 * 60 * 60 * 1000;
+      whereSql += ' AND we.watched_at >= ? AND we.watched_at < ?';
+      itemParams.push(new Date(startUtcMs).toISOString(), new Date(endUtcMs).toISOString());
+    }
 
     const countRow = database.db
       .prepare(`
@@ -300,7 +372,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
         JOIN media_items m ON m.id = we.media_item_id
         WHERE ${whereSql}
       `)
-      .get(...params) as { total: number };
+      .get(...itemParams) as { total: number };
 
     const items = database.db
       .prepare(`
@@ -309,7 +381,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
                we.server_name as serverName, we.library_name as libraryName, we.source,
                m.media_type as mediaType, m.title, m.series_title as seriesTitle,
                m.season_number as seasonNumber, m.episode_number as episodeNumber,
-               m.year, m.poster_path as posterPath
+               m.year, m.poster_path as posterPath, m.backdrop_path as backdropPath
         FROM watch_events we
         LEFT JOIN emby_libraries el ON el.id = we.library_db_id
         JOIN media_items m ON m.id = we.media_item_id
@@ -317,13 +389,14 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
         ORDER BY we.date_known DESC, we.watched_at DESC, we.id DESC
         LIMIT ? OFFSET ?
       `)
-      .all(...params, limit, offset)
+      .all(...itemParams, limit, offset)
       .map((r) => {
         const row = r as Record<string, unknown>;
         return {
           ...row,
           localDate: Number(row.dateKnown) === 1 ? toLocalDayKey(String(row.watchedAt), tzOffset) : null,
           posterUrl: row.posterPath ? `/api/posters/${row.posterPath}` : null,
+          backdropUrl: row.backdropPath ? `/api/posters/${row.backdropPath}` : null,
         };
       });
 
@@ -332,6 +405,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       page,
       limit,
       items,
+      calendarCounts,
       libraries: getUserLibrariesFlat(database, userId),
     });
   });

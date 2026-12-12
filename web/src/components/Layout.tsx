@@ -43,7 +43,7 @@ export function Layout({
             <span className="brand-mark" aria-hidden="true">
               <Film size={16} />
             </span>
-            <span>EmbyLog</span>
+            <span>EmbyTracktv</span>
           </a>
 
           <nav className="desktop-nav" aria-label="主导航">

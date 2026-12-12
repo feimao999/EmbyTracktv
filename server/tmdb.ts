@@ -7,6 +7,7 @@ export interface TmdbEnrichment {
   overview?: string;
   genres?: string[];
   posterFile?: string;
+  backdropFile?: string;
 }
 
 export function extFromContentType(ct: string): string {
@@ -36,6 +37,7 @@ export async function fetchTmdbMetadata(
   mediaType: 'movie' | 'tv',
   tmdbId: string,
   posterDir: string,
+  options: { needPoster?: boolean; needBackdrop?: boolean } = {},
 ): Promise<TmdbEnrichment | null> {
   if (!tmdbApiKey || !tmdbId) return null;
   const controller = new AbortController();
@@ -56,10 +58,11 @@ export async function fetchTmdbMetadata(
       overview?: string;
       genres?: Array<{ name: string }>;
       poster_path?: string;
+      backdrop_path?: string;
     };
 
     let posterFile: string | undefined;
-    if (data.poster_path) {
+    if (options.needPoster !== false && data.poster_path) {
       const imgRes = await fetch(`https://image.tmdb.org/t/p/w342${data.poster_path}`, {
         signal: controller.signal,
       }).catch(() => null);
@@ -68,7 +71,25 @@ export async function fetchTmdbMetadata(
         if (buf.byteLength > 0) {
           posterFile = savePosterToDisk(
             posterDir,
-            `tmdb:${mediaType}:${tmdbId}:${data.poster_path}`,
+            `tmdb:poster:${mediaType}:${tmdbId}:${data.poster_path}`,
+            buf,
+            imgRes.headers.get('content-type') || 'image/jpeg',
+          );
+        }
+      }
+    }
+
+    let backdropFile: string | undefined;
+    if (options.needBackdrop !== false && data.backdrop_path) {
+      const imgRes = await fetch(`https://image.tmdb.org/t/p/w780${data.backdrop_path}`, {
+        signal: controller.signal,
+      }).catch(() => null);
+      if (imgRes && imgRes.ok) {
+        const buf = Buffer.from(await imgRes.arrayBuffer());
+        if (buf.byteLength > 0) {
+          backdropFile = savePosterToDisk(
+            posterDir,
+            `tmdb:backdrop:${mediaType}:${tmdbId}:${data.backdrop_path}`,
             buf,
             imgRes.headers.get('content-type') || 'image/jpeg',
           );
@@ -81,6 +102,7 @@ export async function fetchTmdbMetadata(
       overview: data.overview || undefined,
       genres: Array.isArray(data.genres) ? data.genres.map((g) => g.name).filter(Boolean) : undefined,
       posterFile,
+      backdropFile,
     };
   } catch {
     return null;

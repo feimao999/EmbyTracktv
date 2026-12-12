@@ -1,10 +1,28 @@
 import type { Request, Response, NextFunction } from 'express';
 import { AppConfig, OidcProviderConfig } from './config.js';
 import { AppDatabase, UserRow } from './db.js';
-import { hashPassword, randomToken, sha256Base64Url, sha256Hex, verifyPassword } from './crypto.js';
+import {
+  decryptSecret,
+  encryptSecret,
+  hashPassword,
+  randomToken,
+  sha256Base64Url,
+  sha256Hex,
+  verifyPassword,
+} from './crypto.js';
 
 export const SESSION_COOKIE_NAME = 'embylog_session';
 const SESSION_DAYS = 30;
+
+interface StoredOidcSetting {
+  name: string;
+  issuer: string;
+  clientId: string;
+  clientSecretEnc: string;
+  scopes: string;
+  enabled: boolean;
+  allowRegister: boolean;
+}
 
 interface OidcDiscoveryDoc {
   issuer: string;
@@ -29,15 +47,128 @@ export function isLocalAuthEnabled(database: AppDatabase, config: AppConfig): bo
   return config.allowLocalAuthEnv;
 }
 
-export function isLocalRegisterEnabled(database: AppDatabase, config: AppConfig): boolean {
-  const stored = database.getSetting('local_register_enabled');
-  if (stored !== null) return stored === 'true';
-  return config.allowLocalRegisterEnv;
-}
-
 export function getUserCount(database: AppDatabase): number {
   const row = database.db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number };
   return row.cnt;
+}
+
+export function getOidcProviderConfig(
+  database: AppDatabase,
+  config: AppConfig,
+  id: 'authentik' | 'google',
+): OidcProviderConfig {
+  const raw = database.getSetting(`oidc_provider_${id}`);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as StoredOidcSetting;
+      let secret = '';
+      if (parsed.clientSecretEnc) {
+        try {
+          secret = decryptSecret(parsed.clientSecretEnc, config.appSecret);
+        } catch {
+          secret = '';
+        }
+      }
+      return {
+        id,
+        name: parsed.name || (id === 'google' ? 'Google' : 'Authentik'),
+        issuer: id === 'google' ? 'https://accounts.google.com' : (parsed.issuer || '').replace(/\/+$/, ''),
+        clientId: parsed.clientId || '',
+        clientSecret: secret,
+        scopes: parsed.scopes || 'openid profile email',
+        enabled: Boolean(parsed.enabled),
+        allowRegister: parsed.allowRegister !== false,
+      };
+    } catch {
+      // fall through to defaults
+    }
+  }
+
+  const envDef = config.envOidcDefaults[id];
+  if (envDef) {
+    return { id, ...envDef };
+  }
+
+  return {
+    id,
+    name: id === 'google' ? 'Google' : 'Authentik',
+    issuer: id === 'google' ? 'https://accounts.google.com' : '',
+    clientId: '',
+    clientSecret: '',
+    scopes: 'openid profile email',
+    enabled: false,
+    allowRegister: id === 'authentik',
+  };
+}
+
+export function saveOidcProviderConfig(
+  database: AppDatabase,
+  config: AppConfig,
+  id: 'authentik' | 'google',
+  patch: {
+    name?: string;
+    issuer?: string;
+    clientId?: string;
+    clientSecret?: string;
+    scopes?: string;
+    enabled?: boolean;
+    allowRegister?: boolean;
+  },
+): OidcProviderConfig {
+  const current = getOidcProviderConfig(database, config, id);
+  const nextSecret =
+    typeof patch.clientSecret === 'string' && patch.clientSecret.trim().length > 0
+      ? patch.clientSecret.trim()
+      : current.clientSecret;
+
+  const nextIssuer =
+    id === 'google'
+      ? 'https://accounts.google.com'
+      : (typeof patch.issuer === 'string' ? patch.issuer.trim() : current.issuer).replace(/\/+$/, '');
+
+  const nextClientId = typeof patch.clientId === 'string' ? patch.clientId.trim() : current.clientId;
+  const nextEnabled = typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled;
+  const nextAllowRegister =
+    typeof patch.allowRegister === 'boolean' ? patch.allowRegister : current.allowRegister;
+
+  if (nextEnabled && (!nextIssuer || !nextClientId || !nextSecret)) {
+    throw new Error(
+      id === 'google'
+        ? '启用 Google 登录前请先填完 Client ID 和 Client Secret'
+        : '启用 Authentik 登录前请先填完 Issuer URL、Client ID 和 Client Secret',
+    );
+  }
+
+  const stored: StoredOidcSetting = {
+    name:
+      typeof patch.name === 'string' && patch.name.trim()
+        ? patch.name.trim().slice(0, 40)
+        : current.name,
+    issuer: nextIssuer,
+    clientId: nextClientId,
+    clientSecretEnc: nextSecret ? encryptSecret(nextSecret, config.appSecret) : '',
+    scopes:
+      typeof patch.scopes === 'string' && patch.scopes.trim()
+        ? patch.scopes.trim()
+        : current.scopes || 'openid profile email',
+    enabled: nextEnabled,
+    allowRegister: nextAllowRegister,
+  };
+
+  database.setSetting(`oidc_provider_${id}`, JSON.stringify(stored));
+  discoveryCache.delete(nextIssuer);
+  return getOidcProviderConfig(database, config, id);
+}
+
+export function getActiveOidcProviders(database: AppDatabase, config: AppConfig): OidcProviderConfig[] {
+  const list: OidcProviderConfig[] = [];
+  for (const id of ['authentik', 'google'] as const) {
+    const p = getOidcProviderConfig(database, config, id);
+    if (p.enabled && p.issuer && p.clientId && p.clientSecret) {
+      list.push(p);
+    }
+  }
+  return list;
 }
 
 export function createSession(database: AppDatabase, userId: number): { token: string; expiresAt: Date } {
@@ -88,13 +219,16 @@ export function deleteSession(database: AppDatabase, rawToken: string | undefine
   database.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256Hex(rawToken));
 }
 
-export function registerLocalUser(
+export function registerInitialAdmin(
   database: AppDatabase,
   config: AppConfig,
   username: string,
   password: string,
   displayName?: string,
 ): UserRow {
+  if (getUserCount(database) > 0) {
+    throw new Error('已存在管理员账号，本系统仅支持通过 Authentik 或 Google 注册新用户');
+  }
   const cleanUsername = username.trim().toLowerCase();
   if (!/^[a-z0-9._-]{3,32}$/.test(cleanUsername)) {
     throw new Error('用户名需为 3~32 位字母、数字、点、下划线或连字符');
@@ -102,25 +236,17 @@ export function registerLocalUser(
   if (password.length < 6) {
     throw new Error('密码长度至少为 6 位');
   }
-  const existing = database.db
-    .prepare('SELECT id FROM users WHERE username = ?')
-    .get(cleanUsername);
-  if (existing) {
-    throw new Error('该用户名已被占用');
-  }
 
-  const isFirst = getUserCount(database) === 0;
   const hash = hashPassword(password);
   const res = database.db
     .prepare(`
       INSERT INTO users (username, display_name, password_hash, auth_provider, is_admin, sync_interval_minutes)
-      VALUES (?, ?, ?, 'local', ?, ?)
+      VALUES (?, ?, ?, 'local', 1, ?)
     `)
     .run(
       cleanUsername,
       (displayName || cleanUsername).trim(),
       hash,
-      isFirst ? 1 : 0,
       config.defaultSyncIntervalMinutes,
     );
 
@@ -161,7 +287,7 @@ async function fetchOidcDiscovery(provider: OidcProviderConfig): Promise<OidcDis
   return doc;
 }
 
-function getCallbackUrl(config: AppConfig, providerId: string): string {
+export function getOidcCallbackUrl(config: AppConfig, providerId: string): string {
   return `${config.publicUrl}/api/auth/oidc/${providerId}/callback`;
 }
 
@@ -169,7 +295,6 @@ export async function startOidcFlow(
   config: AppConfig,
   provider: OidcProviderConfig,
 ): Promise<string> {
-  // Prune expired pending states (>10 minutes)
   const now = Date.now();
   for (const [k, v] of pendingOidcStates.entries()) {
     if (now - v.createdAt > 10 * 60 * 1000) pendingOidcStates.delete(k);
@@ -191,7 +316,7 @@ export async function startOidcFlow(
   const params = new URLSearchParams({
     response_type: 'code',
     client_id: provider.clientId,
-    redirect_uri: getCallbackUrl(config, provider.id),
+    redirect_uri: getOidcCallbackUrl(config, provider.id),
     scope: provider.scopes,
     state,
     nonce,
@@ -226,7 +351,7 @@ export async function completeOidcFlow(
   const body = new URLSearchParams({
     grant_type: 'authorization_code',
     code,
-    redirect_uri: getCallbackUrl(config, provider.id),
+    redirect_uri: getOidcCallbackUrl(config, provider.id),
     client_id: provider.clientId,
     client_secret: provider.clientSecret,
     code_verifier: pending.codeVerifier,
@@ -261,7 +386,6 @@ export async function completeOidcFlow(
     }
   }
 
-  // Prefer authoritative userinfo over TLS with the fresh access_token
   if (doc.userinfo_endpoint && tokenData.access_token) {
     const infoRes = await fetch(doc.userinfo_endpoint, {
       headers: { Authorization: `Bearer ${tokenData.access_token}`, Accept: 'application/json' },
@@ -307,14 +431,18 @@ export async function completeOidcFlow(
       .get(bySub.id) as unknown as UserRow;
   }
 
-  // 2. Auto-register new OIDC user (make unique username if collision)
+  // 2. Check whether new user registration is allowed for this OIDC provider
+  const isFirst = getUserCount(database) === 0;
+  if (!isFirst && !provider.allowRegister) {
+    throw new Error(`管理员已禁止通过 ${provider.name} 注册新账号`);
+  }
+
   let candidate = preferredUsername.slice(0, 28) || 'user';
   let suffix = 1;
   while (database.db.prepare('SELECT id FROM users WHERE username = ?').get(candidate)) {
     candidate = `${preferredUsername.slice(0, 22)}_${suffix++}`;
   }
 
-  const isFirst = getUserCount(database) === 0;
   const inserted = database.db
     .prepare(`
       INSERT INTO users (

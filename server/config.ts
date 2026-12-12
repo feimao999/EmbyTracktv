@@ -9,6 +9,8 @@ export interface OidcProviderConfig {
   clientId: string;
   clientSecret: string;
   scopes: string;
+  enabled: boolean;
+  allowRegister: boolean;
 }
 
 export interface AppConfig {
@@ -22,9 +24,11 @@ export interface AppConfig {
   cookieSecure: boolean;
   defaultSyncIntervalMinutes: number;
   allowLocalAuthEnv: boolean;
-  allowLocalRegisterEnv: boolean;
   tmdbApiKeyEnv: string;
-  oidcProviders: OidcProviderConfig[];
+  envOidcDefaults: {
+    authentik?: Omit<OidcProviderConfig, 'id'>;
+    google?: Omit<OidcProviderConfig, 'id'>;
+  };
 }
 
 function parseBool(val: string | undefined, defaultVal: boolean): boolean {
@@ -59,28 +63,30 @@ export function loadConfig(): AppConfig {
   const appSecret = loadOrCreateSecret(dataDir, process.env.APP_SECRET);
   const cookieSecure = parseBool(process.env.COOKIE_SECURE, publicUrl.startsWith('https://'));
 
-  const oidcProviders: OidcProviderConfig[] = [];
+  const envOidcDefaults: AppConfig['envOidcDefaults'] = {};
 
   if (process.env.OIDC_ISSUER && process.env.OIDC_CLIENT_ID && process.env.OIDC_CLIENT_SECRET) {
-    oidcProviders.push({
-      id: 'authentik',
+    envOidcDefaults.authentik = {
       name: process.env.OIDC_NAME?.trim() || 'Authentik',
       issuer: process.env.OIDC_ISSUER.trim().replace(/\/+$/, ''),
       clientId: process.env.OIDC_CLIENT_ID.trim(),
       clientSecret: process.env.OIDC_CLIENT_SECRET.trim(),
       scopes: process.env.OIDC_SCOPES?.trim() || 'openid profile email',
-    });
+      enabled: true,
+      allowRegister: true,
+    };
   }
 
   if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
-    oidcProviders.push({
-      id: 'google',
+    envOidcDefaults.google = {
       name: 'Google',
       issuer: 'https://accounts.google.com',
       clientId: process.env.GOOGLE_CLIENT_ID.trim(),
       clientSecret: process.env.GOOGLE_CLIENT_SECRET.trim(),
       scopes: 'openid profile email',
-    });
+      enabled: true,
+      allowRegister: true,
+    };
   }
 
   return {
@@ -94,8 +100,7 @@ export function loadConfig(): AppConfig {
     cookieSecure,
     defaultSyncIntervalMinutes: Math.max(1, Number(process.env.SYNC_INTERVAL_MINUTES || 5)),
     allowLocalAuthEnv: parseBool(process.env.ALLOW_LOCAL_AUTH, true),
-    allowLocalRegisterEnv: parseBool(process.env.ALLOW_LOCAL_REGISTER, true),
     tmdbApiKeyEnv: (process.env.TMDB_API_KEY || '').trim(),
-    oidcProviders,
+    envOidcDefaults,
   };
 }

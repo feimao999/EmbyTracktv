@@ -227,21 +227,8 @@ async function runSyncEmbyServer(
   try {
     const token = decryptSecret(server.token_enc, config.appSecret);
 
-    // Resolve optional TMDB API key (user setting > env)
-    let tmdbKey = tmdbApiKeyOverride ?? '';
-    if (!tmdbKey) {
-      const userRow = database.db
-        .prepare('SELECT tmdb_api_key_enc FROM users WHERE id = ?')
-        .get(server.user_id) as { tmdb_api_key_enc: string | null } | undefined;
-      if (userRow?.tmdb_api_key_enc) {
-        try {
-          tmdbKey = decryptSecret(userRow.tmdb_api_key_enc, config.appSecret);
-        } catch {
-          tmdbKey = '';
-        }
-      }
-      if (!tmdbKey) tmdbKey = config.tmdbApiKeyEnv;
-    }
+    // Optional fallback TMDB API key from Docker Compose env only (used only when Emby has no artwork)
+    const tmdbKey = tmdbApiKeyOverride ?? config.tmdbApiKeyEnv;
 
     // Refresh library list
     const libraries = await refreshServerLibraries(database, config, server);
@@ -253,9 +240,13 @@ async function runSyncEmbyServer(
     let eventsAdded = 0;
     let upNextCount = 0;
 
-    // Cache TMDB lookups within this sync run per series/movie
-    const tmdbEnrichedCache = new Map<string, { posterFile?: string; genres?: string[]; overview?: string }>();
+    // Cache TMDB fallback lookups within this sync run per series/movie
+    const tmdbEnrichedCache = new Map<
+      string,
+      { posterFile?: string; backdropFile?: string; genres?: string[]; overview?: string }
+    >();
     const posterFetchedThisRun = new Set<string>();
+    const backdropFetchedThisRun = new Set<string>();
 
     const upsertMedia = async (item: EmbyItem, seriesItem?: EmbyItem): Promise<MediaItemRow> => {
       const iden = buildCanonicalIdentity(item, seriesItem);
@@ -264,33 +255,12 @@ async function runSyncEmbyServer(
         .get(iden.canonicalKey) as unknown as MediaItemRow | undefined;
 
       let posterPath = existing?.poster_path || null;
+      let backdropPath = existing?.backdrop_path || null;
       let genres = iden.genres;
       let overview = iden.overview || existing?.overview || null;
       let tmdbEnriched = existing?.tmdb_enriched || 0;
 
-      // Optional TMDB enrichment (for movie or parent series)
-      if (tmdbKey && iden.tmdbId && !tmdbEnriched) {
-        const tmdbCacheKey = `${iden.mediaType === 'movie' ? 'movie' : 'tv'}:${iden.tmdbId}`;
-        let tmdbData = tmdbEnrichedCache.get(tmdbCacheKey);
-        if (!tmdbData) {
-          const fetched = await fetchTmdbMetadata(
-            tmdbKey,
-            iden.mediaType === 'movie' ? 'movie' : 'tv',
-            iden.tmdbId,
-            config.posterDir,
-          );
-          tmdbData = fetched || {};
-          tmdbEnrichedCache.set(tmdbCacheKey, tmdbData);
-        }
-        if (tmdbData.posterFile) posterPath = tmdbData.posterFile;
-        if (tmdbData.genres && tmdbData.genres.length > 0 && genres.length === 0) {
-          genres = tmdbData.genres;
-        }
-        if (tmdbData.overview && !overview) overview = tmdbData.overview;
-        tmdbEnriched = 1;
-      }
-
-      // Fallback: download poster from Emby and cache locally
+      // 1. Prefer Emby vertical poster (series Primary for episodes, item Primary for movies)
       if (!posterPath) {
         const imageTargetId =
           iden.mediaType === 'episode' && (seriesItem?.Id || item.SeriesId)
@@ -303,13 +273,12 @@ async function runSyncEmbyServer(
           if (downloaded) {
             posterPath = savePosterToDisk(
               config.posterDir,
-              `emby:${posterKey}`,
+              `emby:poster:${posterKey}`,
               downloaded.buffer,
               downloaded.contentType,
             );
           }
         } else if (iden.seriesCanonicalKey) {
-          // Reuse poster already saved for sibling episode of same series
           const sibling = database.db
             .prepare(
               'SELECT poster_path FROM media_items WHERE series_canonical_key = ? AND poster_path IS NOT NULL LIMIT 1',
@@ -317,6 +286,72 @@ async function runSyncEmbyServer(
             .get(iden.seriesCanonicalKey) as { poster_path: string } | undefined;
           if (sibling?.poster_path) posterPath = sibling.poster_path;
         }
+      }
+
+      // 2. Prefer Emby 16:9 landscape artwork:
+      //    - For episodes: Episode's own Primary image is the 16:9 episode still! Fallback to Series Backdrop.
+      //    - For movies: Movie's Backdrop image.
+      if (!backdropPath) {
+        const stillKey = iden.canonicalKey;
+        if (!backdropFetchedThisRun.has(stillKey)) {
+          backdropFetchedThisRun.add(stillKey);
+          if (iden.mediaType === 'episode') {
+            const epStill = await downloadEmbyImage(server.base_url, token, item.Id, 'Primary', 640);
+            if (epStill) {
+              backdropPath = savePosterToDisk(
+                config.posterDir,
+                `emby:still:${stillKey}`,
+                epStill.buffer,
+                epStill.contentType,
+              );
+            } else if (seriesItem?.Id || item.SeriesId) {
+              const sid = seriesItem?.Id || item.SeriesId!;
+              const serBackdrop = await downloadEmbyImage(server.base_url, token, sid, 'Backdrop', 640);
+              if (serBackdrop) {
+                backdropPath = savePosterToDisk(
+                  config.posterDir,
+                  `emby:backdrop:${iden.seriesCanonicalKey || sid}`,
+                  serBackdrop.buffer,
+                  serBackdrop.contentType,
+                );
+              }
+            }
+          } else {
+            const movBackdrop = await downloadEmbyImage(server.base_url, token, item.Id, 'Backdrop', 640);
+            if (movBackdrop) {
+              backdropPath = savePosterToDisk(
+                config.posterDir,
+                `emby:backdrop:${stillKey}`,
+                movBackdrop.buffer,
+                movBackdrop.contentType,
+              );
+            }
+          }
+        }
+      }
+
+      // 3. Fallback to TMDB API ONLY when Emby lacks poster or backdrop
+      if (tmdbKey && iden.tmdbId && !tmdbEnriched && (!posterPath || !backdropPath)) {
+        const tmdbCacheKey = `${iden.mediaType === 'movie' ? 'movie' : 'tv'}:${iden.tmdbId}`;
+        let tmdbData = tmdbEnrichedCache.get(tmdbCacheKey);
+        if (!tmdbData) {
+          const fetched = await fetchTmdbMetadata(
+            tmdbKey,
+            iden.mediaType === 'movie' ? 'movie' : 'tv',
+            iden.tmdbId,
+            config.posterDir,
+            { needPoster: !posterPath, needBackdrop: !backdropPath },
+          );
+          tmdbData = fetched || {};
+          tmdbEnrichedCache.set(tmdbCacheKey, tmdbData);
+        }
+        if (!posterPath && tmdbData.posterFile) posterPath = tmdbData.posterFile;
+        if (!backdropPath && tmdbData.backdropFile) backdropPath = tmdbData.backdropFile;
+        if (tmdbData.genres && tmdbData.genres.length > 0 && genres.length === 0) {
+          genres = tmdbData.genres;
+        }
+        if (tmdbData.overview && !overview) overview = tmdbData.overview;
+        tmdbEnriched = 1;
       }
 
       const genresJson = JSON.stringify(
@@ -332,7 +367,9 @@ async function runSyncEmbyServer(
                 year = COALESCE(?, year), runtime_minutes = ?, genres_json = ?,
                 overview = COALESCE(?, overview),
                 tmdb_id = COALESCE(?, tmdb_id), imdb_id = COALESCE(?, imdb_id), tvdb_id = COALESCE(?, tvdb_id),
-                poster_path = COALESCE(?, poster_path), tmdb_enriched = ?, updated_at = datetime('now')
+                poster_path = COALESCE(?, poster_path),
+                backdrop_path = COALESCE(?, backdrop_path),
+                tmdb_enriched = ?, updated_at = datetime('now')
             WHERE id = ?
           `)
           .run(
@@ -348,6 +385,7 @@ async function runSyncEmbyServer(
             iden.imdbId,
             iden.tvdbId,
             posterPath,
+            backdropPath,
             tmdbEnriched,
             existing.id,
           );
@@ -361,8 +399,8 @@ async function runSyncEmbyServer(
           INSERT INTO media_items (
             canonical_key, series_canonical_key, media_type, title, series_title,
             season_number, episode_number, year, runtime_minutes, genres_json,
-            overview, tmdb_id, imdb_id, tvdb_id, poster_path, tmdb_enriched
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            overview, tmdb_id, imdb_id, tvdb_id, poster_path, backdrop_path, tmdb_enriched
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           iden.canonicalKey,
@@ -380,6 +418,7 @@ async function runSyncEmbyServer(
           iden.imdbId,
           iden.tvdbId,
           posterPath,
+          backdropPath,
           tmdbEnriched,
         );
 

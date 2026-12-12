@@ -908,6 +908,275 @@ dialog.app-dialog h1 {
   }
 }
 
+/* Segmented media type pills */
+.segment-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.22rem;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.segment-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.38rem 0.8rem;
+  min-block-size: 34px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+  font-weight: 500;
+  transition: all 0.15s;
+}
+
+.segment-pill[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 650;
+}
+
+/* Weekly calendar strip (Trakt-inspired day browser) */
+.week-strip-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.65rem 0.75rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: var(--shadow);
+  margin-block-end: 1.25rem;
+}
+
+.week-strip-days {
+  flex: 1;
+  display: grid;
+  grid-template-columns: repeat(7, minmax(56px, 1fr));
+  gap: 0.3rem;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.week-strip-days::-webkit-scrollbar {
+  display: none;
+}
+
+.week-day-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.15rem;
+  padding: 0.45rem 0.25rem;
+  min-block-size: 74px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.week-day-btn:hover {
+  background: var(--surface-2);
+}
+
+.week-day-btn[data-today="true"] {
+  border-color: var(--border);
+}
+
+.week-day-btn[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.week-day-dow {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.week-day-num {
+  font-size: 1rem;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.week-day-month {
+  font-size: 0.7rem;
+  color: var(--text-muted);
+}
+
+.week-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-block-size: 12px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.week-dot {
+  inline-size: 5px;
+  block-size: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* 16:9 Landscape History Cards */
+.history-day-section {
+  margin-block-end: 1.6rem;
+}
+
+.history-day-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-block-end: 0.75rem;
+  padding-block-end: 0.35rem;
+  border-block-end: 1px solid var(--border);
+}
+
+.history-day-title {
+  display: flex;
+  align-items: baseline;
+  gap: 0.55rem;
+}
+
+.history-day-big {
+  font-size: 1.45rem;
+  font-weight: 750;
+  line-height: 1;
+}
+
+.history-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 0.9rem;
+}
+
+.history-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  min-inline-size: 0;
+}
+
+.still-box {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  inline-size: 100%;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  overflow: clip;
+}
+
+.still-box img {
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+}
+
+.still-badge {
+  position: absolute;
+  inset-block-end: 0.45rem;
+  inset-inline-start: 0.45rem;
+  padding: 0.16rem 0.5rem;
+  border-radius: 6px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: rgba(10, 14, 20, 0.78);
+  color: #f8fafc;
+  backdrop-filter: blur(4px);
+}
+
+.still-delete-btn {
+  position: absolute;
+  inset-block-start: 0.4rem;
+  inset-inline-end: 0.4rem;
+  inline-size: 30px;
+  block-size: 30px;
+  border-radius: 8px;
+  border: none;
+  background: rgba(10, 14, 20, 0.72);
+  color: #f8fafc;
+  display: grid;
+  place-items: center;
+  opacity: 0.85;
+  transition: background 0.15s, opacity 0.15s;
+}
+
+.still-delete-btn:hover {
+  background: var(--danger);
+  opacity: 1;
+}
+
+.history-card-title {
+  font-size: 0.92rem;
+  font-weight: 650;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  line-clamp: 1;
+  overflow: clip;
+}
+
+.history-card-sub {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  line-clamp: 1;
+  overflow: clip;
+}
+
+.protocol-input-row {
+  display: flex;
+  align-items: stretch;
+  gap: 0.4rem;
+}
+
+.protocol-select {
+  inline-size: auto;
+  min-inline-size: 104px;
+  flex-shrink: 0;
+}
+
+.code-copy-box {
+  padding: 0.5rem 0.7rem;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  word-break: break-all;
+  color: var(--text-muted);
+}
+
+/* Mobile horizontal swipe for day history cards */
+@media (max-width: 720px) {
+  .history-card-grid {
+    display: flex;
+    overflow-x: auto;
+    scroll-snap-type: x proximity;
+    gap: 0.75rem;
+    padding-block-end: 0.35rem;
+  }
+
+  .history-card {
+    flex: 0 0 74%;
+    max-inline-size: 270px;
+    scroll-snap-align: start;
+  }
+}
+
 /* Mobile Responsive */
 @media (max-width: 720px) {
   .desktop-nav,
