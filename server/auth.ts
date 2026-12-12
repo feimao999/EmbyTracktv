@@ -1,0 +1,374 @@
+import type { Request, Response, NextFunction } from 'express';
+import { AppConfig, OidcProviderConfig } from './config.js';
+import { AppDatabase, UserRow } from './db.js';
+import { hashPassword, randomToken, sha256Base64Url, sha256Hex, verifyPassword } from './crypto.js';
+
+export const SESSION_COOKIE_NAME = 'embylog_session';
+const SESSION_DAYS = 30;
+
+interface OidcDiscoveryDoc {
+  issuer: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  userinfo_endpoint?: string;
+}
+
+interface PendingOidcState {
+  providerId: string;
+  codeVerifier: string;
+  nonce: string;
+  createdAt: number;
+}
+
+const discoveryCache = new Map<string, { doc: OidcDiscoveryDoc; fetchedAt: number }>();
+const pendingOidcStates = new Map<string, PendingOidcState>();
+
+export function isLocalAuthEnabled(database: AppDatabase, config: AppConfig): boolean {
+  const stored = database.getSetting('local_auth_enabled');
+  if (stored !== null) return stored === 'true';
+  return config.allowLocalAuthEnv;
+}
+
+export function isLocalRegisterEnabled(database: AppDatabase, config: AppConfig): boolean {
+  const stored = database.getSetting('local_register_enabled');
+  if (stored !== null) return stored === 'true';
+  return config.allowLocalRegisterEnv;
+}
+
+export function getUserCount(database: AppDatabase): number {
+  const row = database.db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number };
+  return row.cnt;
+}
+
+export function createSession(database: AppDatabase, userId: number): { token: string; expiresAt: Date } {
+  const token = randomToken(32);
+  const tokenHash = sha256Hex(token);
+  const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000);
+  database.db
+    .prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)')
+    .run(tokenHash, userId, expiresAt.toISOString());
+  return { token, expiresAt };
+}
+
+export function setSessionCookie(res: Response, config: AppConfig, token: string, expiresAt: Date): void {
+  res.cookie(SESSION_COOKIE_NAME, token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: config.cookieSecure,
+    expires: expiresAt,
+    path: '/',
+  });
+}
+
+export function clearSessionCookie(res: Response, config: AppConfig): void {
+  res.clearCookie(SESSION_COOKIE_NAME, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: config.cookieSecure,
+    path: '/',
+  });
+}
+
+export function getUserFromSessionToken(database: AppDatabase, rawToken: string | undefined): UserRow | null {
+  if (!rawToken) return null;
+  const tokenHash = sha256Hex(rawToken);
+  const row = database.db
+    .prepare(`
+      SELECT u.*
+      FROM sessions s
+      JOIN users u ON u.id = s.user_id
+      WHERE s.token_hash = ? AND s.expires_at > ?
+    `)
+    .get(tokenHash, new Date().toISOString()) as unknown as UserRow | undefined;
+  return row || null;
+}
+
+export function deleteSession(database: AppDatabase, rawToken: string | undefined): void {
+  if (!rawToken) return;
+  database.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256Hex(rawToken));
+}
+
+export function registerLocalUser(
+  database: AppDatabase,
+  config: AppConfig,
+  username: string,
+  password: string,
+  displayName?: string,
+): UserRow {
+  const cleanUsername = username.trim().toLowerCase();
+  if (!/^[a-z0-9._-]{3,32}$/.test(cleanUsername)) {
+    throw new Error('用户名需为 3~32 位字母、数字、点、下划线或连字符');
+  }
+  if (password.length < 6) {
+    throw new Error('密码长度至少为 6 位');
+  }
+  const existing = database.db
+    .prepare('SELECT id FROM users WHERE username = ?')
+    .get(cleanUsername);
+  if (existing) {
+    throw new Error('该用户名已被占用');
+  }
+
+  const isFirst = getUserCount(database) === 0;
+  const hash = hashPassword(password);
+  const res = database.db
+    .prepare(`
+      INSERT INTO users (username, display_name, password_hash, auth_provider, is_admin, sync_interval_minutes)
+      VALUES (?, ?, ?, 'local', ?, ?)
+    `)
+    .run(
+      cleanUsername,
+      (displayName || cleanUsername).trim(),
+      hash,
+      isFirst ? 1 : 0,
+      config.defaultSyncIntervalMinutes,
+    );
+
+  return database.db
+    .prepare('SELECT * FROM users WHERE id = ?')
+    .get(Number(res.lastInsertRowid)) as unknown as UserRow;
+}
+
+export function authenticateLocalUser(
+  database: AppDatabase,
+  username: string,
+  password: string,
+): UserRow | null {
+  const clean = username.trim().toLowerCase();
+  const user = database.db
+    .prepare('SELECT * FROM users WHERE username = ? OR lower(email) = ?')
+    .get(clean, clean) as unknown as UserRow | undefined;
+  if (!user || !user.password_hash) return null;
+  if (!verifyPassword(password, user.password_hash)) return null;
+  return user;
+}
+
+async function fetchOidcDiscovery(provider: OidcProviderConfig): Promise<OidcDiscoveryDoc> {
+  const cached = discoveryCache.get(provider.issuer);
+  if (cached && Date.now() - cached.fetchedAt < 30 * 60 * 1000) {
+    return cached.doc;
+  }
+  const url = `${provider.issuer}/.well-known/openid-configuration`;
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`OIDC Discovery 失败 (${res.status}): ${url}`);
+  }
+  const doc = (await res.json()) as OidcDiscoveryDoc;
+  if (!doc.authorization_endpoint || !doc.token_endpoint) {
+    throw new Error('OIDC Discovery 响应缺少必要端点');
+  }
+  discoveryCache.set(provider.issuer, { doc, fetchedAt: Date.now() });
+  return doc;
+}
+
+function getCallbackUrl(config: AppConfig, providerId: string): string {
+  return `${config.publicUrl}/api/auth/oidc/${providerId}/callback`;
+}
+
+export async function startOidcFlow(
+  config: AppConfig,
+  provider: OidcProviderConfig,
+): Promise<string> {
+  // Prune expired pending states (>10 minutes)
+  const now = Date.now();
+  for (const [k, v] of pendingOidcStates.entries()) {
+    if (now - v.createdAt > 10 * 60 * 1000) pendingOidcStates.delete(k);
+  }
+
+  const doc = await fetchOidcDiscovery(provider);
+  const state = randomToken(24);
+  const nonce = randomToken(24);
+  const codeVerifier = randomToken(32);
+  const codeChallenge = sha256Base64Url(codeVerifier);
+
+  pendingOidcStates.set(state, {
+    providerId: provider.id,
+    codeVerifier,
+    nonce,
+    createdAt: now,
+  });
+
+  const params = new URLSearchParams({
+    response_type: 'code',
+    client_id: provider.clientId,
+    redirect_uri: getCallbackUrl(config, provider.id),
+    scope: provider.scopes,
+    state,
+    nonce,
+    code_challenge: codeChallenge,
+    code_challenge_method: 'S256',
+  });
+
+  return `${doc.authorization_endpoint}?${params.toString()}`;
+}
+
+function decodeJwtPayload(jwt: string): Record<string, unknown> {
+  const parts = jwt.split('.');
+  if (parts.length < 2) throw new Error('无效的 ID Token');
+  const json = Buffer.from(parts[1], 'base64url').toString('utf8');
+  return JSON.parse(json) as Record<string, unknown>;
+}
+
+export async function completeOidcFlow(
+  database: AppDatabase,
+  config: AppConfig,
+  provider: OidcProviderConfig,
+  code: string,
+  state: string,
+): Promise<UserRow> {
+  const pending = pendingOidcStates.get(state);
+  if (!pending || pending.providerId !== provider.id) {
+    throw new Error('登录状态无效或已过期，请重新登录');
+  }
+  pendingOidcStates.delete(state);
+
+  const doc = await fetchOidcDiscovery(provider);
+  const body = new URLSearchParams({
+    grant_type: 'authorization_code',
+    code,
+    redirect_uri: getCallbackUrl(config, provider.id),
+    client_id: provider.clientId,
+    client_secret: provider.clientSecret,
+    code_verifier: pending.codeVerifier,
+  });
+
+  const tokenRes = await fetch(doc.token_endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+    body: body.toString(),
+  });
+  if (!tokenRes.ok) {
+    const errText = await tokenRes.text().catch(() => '');
+    throw new Error(`OIDC Token 交换失败 (${tokenRes.status}): ${errText.slice(0, 200)}`);
+  }
+
+  const tokenData = (await tokenRes.json()) as {
+    access_token?: string;
+    id_token?: string;
+  };
+
+  let claims: Record<string, unknown> = {};
+  if (tokenData.id_token) {
+    claims = decodeJwtPayload(tokenData.id_token);
+    if (claims.nonce && claims.nonce !== pending.nonce) {
+      throw new Error('OIDC Nonce 校验失败');
+    }
+    if (claims.aud) {
+      const audList = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+      if (!audList.includes(provider.clientId)) {
+        throw new Error('OIDC Client Audience 校验失败');
+      }
+    }
+  }
+
+  // Prefer authoritative userinfo over TLS with the fresh access_token
+  if (doc.userinfo_endpoint && tokenData.access_token) {
+    const infoRes = await fetch(doc.userinfo_endpoint, {
+      headers: { Authorization: `Bearer ${tokenData.access_token}`, Accept: 'application/json' },
+    });
+    if (infoRes.ok) {
+      const userinfo = (await infoRes.json()) as Record<string, unknown>;
+      claims = { ...claims, ...userinfo };
+    }
+  }
+
+  const sub = String(claims.sub || '').trim();
+  if (!sub) {
+    throw new Error('OIDC 未返回用户标识 (sub)');
+  }
+
+  const email = claims.email ? String(claims.email).trim().toLowerCase() : null;
+  const preferredUsername = String(
+    claims.preferred_username || (email ? email.split('@')[0] : '') || `${provider.id}_${sub.slice(0, 8)}`,
+  )
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '_');
+  const displayName = String(claims.name || claims.preferred_username || email || preferredUsername).trim();
+  const avatarUrl = claims.picture ? String(claims.picture) : null;
+
+  // 1. Existing user by provider + subject
+  const bySub = database.db
+    .prepare('SELECT * FROM users WHERE auth_provider = ? AND provider_subject = ?')
+    .get(provider.id, sub) as unknown as UserRow | undefined;
+
+  if (bySub) {
+    database.db
+      .prepare(`
+        UPDATE users
+        SET email = COALESCE(?, email),
+            display_name = ?,
+            avatar_url = COALESCE(?, avatar_url),
+            updated_at = datetime('now')
+        WHERE id = ?
+      `)
+      .run(email, displayName, avatarUrl, bySub.id);
+    return database.db
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .get(bySub.id) as unknown as UserRow;
+  }
+
+  // 2. Auto-register new OIDC user (make unique username if collision)
+  let candidate = preferredUsername.slice(0, 28) || 'user';
+  let suffix = 1;
+  while (database.db.prepare('SELECT id FROM users WHERE username = ?').get(candidate)) {
+    candidate = `${preferredUsername.slice(0, 22)}_${suffix++}`;
+  }
+
+  const isFirst = getUserCount(database) === 0;
+  const inserted = database.db
+    .prepare(`
+      INSERT INTO users (
+        username, email, display_name, avatar_url, auth_provider, provider_subject,
+        is_admin, sync_interval_minutes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    .run(
+      candidate,
+      email,
+      displayName,
+      avatarUrl,
+      provider.id,
+      sub,
+      isFirst ? 1 : 0,
+      config.defaultSyncIntervalMinutes,
+    );
+
+  return database.db
+    .prepare('SELECT * FROM users WHERE id = ?')
+    .get(Number(inserted.lastInsertRowid)) as unknown as UserRow;
+}
+
+export interface AuthedRequest extends Request {
+  user?: UserRow;
+}
+
+export function attachAuthMiddleware(database: AppDatabase) {
+  return (req: AuthedRequest, _res: Response, next: NextFunction): void => {
+    const token = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const user = getUserFromSessionToken(database, token);
+    if (user) {
+      req.user = user;
+    }
+    next();
+  };
+}
+
+export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.user) {
+    res.status(401).json({ error: '请先登录' });
+    return;
+  }
+  next();
+}
+
+export function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.user) {
+    res.status(401).json({ error: '请先登录' });
+    return;
+  }
+  if (!req.user.is_admin) {
+    res.status(403).json({ error: '需要管理员权限' });
+    return;
+  }
+  next();
+}

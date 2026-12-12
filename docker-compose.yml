@@ -1,0 +1,14 @@
+services:
+  embytracktv:
+    image: ghcr.io/feimao999/embytracktv:latest
+    container_name: embytracktv
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3080}:3080"
+    env_file:
+      - .env
+    environment:
+      - DATA_DIR=/app/data
+      - TZ=${TZ:-Asia/Shanghai}
+    volumes:
+      - ./data:/app/data

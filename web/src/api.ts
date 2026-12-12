@@ -1,0 +1,310 @@
+export interface UserProfile {
+  id: number;
+  username: string;
+  email: string | null;
+  displayName: string;
+  avatarUrl: string | null;
+  authProvider: string;
+  isAdmin: boolean;
+  syncIntervalMinutes: number;
+  hasUserTmdbKey: boolean;
+  hasEnvTmdbKey: boolean;
+}
+
+export interface AdminSettings {
+  localAuthEnabled: boolean;
+  localRegisterEnabled: boolean;
+  oidcProvidersCount: number;
+}
+
+export interface AuthProvidersInfo {
+  hasUsers: boolean;
+  localAuthEnabled: boolean;
+  localRegisterEnabled: boolean;
+  oidcProviders: Array<{ id: 'authentik' | 'google'; name: string }>;
+}
+
+export interface LibraryInfo {
+  id: number;
+  serverId?: number;
+  serverName?: string;
+  embyLibraryId?: string;
+  name: string;
+  collectionType: string;
+  syncEnabled: boolean;
+  isVisible: boolean;
+}
+
+export interface EmbyServerInfo {
+  id: number;
+  name: string;
+  baseUrl: string;
+  authMode: 'user_token' | 'api_key';
+  embyUserId: string;
+  embyUsername: string;
+  importHistory: boolean;
+  initialSyncDone: boolean;
+  enabled: boolean;
+  lastSyncAt: string | null;
+  lastSyncStatus: string | null;
+  lastSyncError: string | null;
+  libraries: LibraryInfo[];
+}
+
+export interface UpNextItem {
+  id: number;
+  kind: 'resume' | 'next_up';
+  progressPercent: number;
+  lastActivityAt: string | null;
+  serverId: number;
+  serverName: string;
+  libraryId: number;
+  libraryName: string;
+  mediaId: number;
+  mediaType: 'movie' | 'episode';
+  title: string;
+  seriesTitle: string | null;
+  seasonNumber: number | null;
+  episodeNumber: number | null;
+  year: number | null;
+  runtimeMinutes: number;
+  posterUrl: string | null;
+}
+
+export interface WatchEventItem {
+  id: number;
+  watchedAt: string;
+  localDate: string | null;
+  dateKnown: number;
+  runtimeMinutes: number;
+  serverId?: number | null;
+  serverName: string;
+  libraryName: string;
+  source: string;
+  mediaType: 'movie' | 'episode';
+  title: string;
+  seriesTitle: string | null;
+  seasonNumber: number | null;
+  episodeNumber: number | null;
+  year: number | null;
+  posterUrl: string | null;
+}
+
+export interface HeatmapPoint {
+  date: string;
+  count: number;
+  minutes: number;
+}
+
+export interface DashboardData {
+  summary: {
+    totalMinutes: number;
+    totalWatches: number;
+    movieCount: number;
+    episodeCount: number;
+    uniqueShowsCount: number;
+    activeDays365: number;
+    currentStreakDays: number;
+  };
+  upNext: UpNextItem[];
+  recentHistory: WatchEventItem[];
+  heatmap: HeatmapPoint[];
+  libraries: LibraryInfo[];
+  servers: Array<{
+    id: number;
+    name: string;
+    enabled: number;
+    lastSyncAt: string | null;
+    lastSyncStatus: string | null;
+    lastSyncError: string | null;
+  }>;
+}
+
+export interface HistoryResponse {
+  total: number;
+  page: number;
+  limit: number;
+  items: WatchEventItem[];
+  libraries: LibraryInfo[];
+}
+
+export interface StatsResponse {
+  year: string;
+  availableYears: string[];
+  totals: {
+    totalMinutes: number;
+    totalWatches: number;
+    movieCount: number;
+    episodeCount: number;
+    uniqueMovies: number;
+    uniqueShows: number;
+    activeDays: number;
+  };
+  heatmap: HeatmapPoint[];
+  monthly: Array<{ month: string; watches: number; minutes: number; movies: number; episodes: number }>;
+  genres: Array<{ name: string; count: number; minutes: number }>;
+  servers: Array<{ name: string; count: number; minutes: number }>;
+  topShows: Array<{ seriesTitle: string; episodes: number; minutes: number; posterUrl: string | null }>;
+  libraries: LibraryInfo[];
+}
+
+export function getLocalTzOffset(): number {
+  return -new Date().getTimezoneOffset();
+}
+
+export function formatDuration(minutes: number): string {
+  const m = Math.max(0, Math.round(minutes || 0));
+  if (m < 60) return `${m} 分钟`;
+  const hours = Math.floor(m / 60);
+  const rem = m % 60;
+  if (hours < 24) return rem > 0 ? `${hours} 小时 ${rem} 分` : `${hours} 小时`;
+  const days = Math.floor(hours / 24);
+  const remH = hours % 24;
+  return remH > 0 ? `${days} 天 ${remH} 小时` : `${days} 天`;
+}
+
+export function formatEpisodeCode(season: number | null, episode: number | null): string {
+  if (season === null && episode === null) return '';
+  const s = String(season ?? 0).padStart(2, '0');
+  const e = String(episode ?? 0).padStart(2, '0');
+  return `S${s}E${e}`;
+}
+
+export function formatTimeShort(iso: string): string {
+  try {
+    return new Intl.DateTimeFormat('zh-CN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(new Date(iso));
+  } catch {
+    return '';
+  }
+}
+
+export function formatDateTime(iso: string | null): string {
+  if (!iso) return '从未';
+  try {
+    return new Intl.DateTimeFormat('zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(new Date(iso));
+  } catch {
+    return iso;
+  }
+}
+
+async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(init?.headers || {}),
+    },
+  });
+  if (!res.ok) {
+    let msg = `请求失败 (${res.status})`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) msg = data.error;
+    } catch {
+      // Ignore parse error
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  getProviders: () => apiFetch<AuthProvidersInfo>('/api/auth/providers'),
+  getMe: () => apiFetch<{ user: UserProfile; adminSettings?: AdminSettings }>('/api/auth/me'),
+  login: (username: string, password: string) =>
+    apiFetch<{ user: UserProfile }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  register: (username: string, password: string, displayName?: string) =>
+    apiFetch<{ user: UserProfile }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, displayName }),
+    }),
+  logout: () => apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  updatePreferences: (payload: {
+    displayName?: string;
+    syncIntervalMinutes?: number;
+    tmdbApiKey?: string;
+    clearTmdbKey?: boolean;
+  }) =>
+    apiFetch<{ user: UserProfile }>('/api/auth/preferences', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  updateAdminSettings: (payload: { localAuthEnabled?: boolean; localRegisterEnabled?: boolean }) =>
+    apiFetch<AdminSettings>('/api/auth/admin/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  getServers: () => apiFetch<{ servers: EmbyServerInfo[] }>('/api/servers'),
+  probeApiKey: (baseUrl: string, apiKey: string) =>
+    apiFetch<{ serverName: string; users: Array<{ id: string; name: string }> }>(
+      '/api/servers/probe-api-key',
+      { method: 'POST', body: JSON.stringify({ baseUrl, apiKey }) },
+    ),
+  addServer: (payload: Record<string, unknown>) =>
+    apiFetch<{ server: EmbyServerInfo }>('/api/servers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateServer: (id: number, payload: { name?: string; enabled?: boolean }) =>
+    apiFetch<{ server: EmbyServerInfo }>(`/api/servers/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteServer: (id: number, keepHistory: boolean) =>
+    apiFetch<{ ok: boolean }>(`/api/servers/${id}?keepHistory=${keepHistory ? 'true' : 'false'}`, {
+      method: 'DELETE',
+    }),
+  refreshLibraries: (id: number) =>
+    apiFetch<{ server: EmbyServerInfo }>(`/api/servers/${id}/refresh-libraries`, { method: 'POST' }),
+  updateLibrary: (serverId: number, libId: number, payload: { syncEnabled?: boolean; isVisible?: boolean }) =>
+    apiFetch<{ library: LibraryInfo }>(`/api/servers/${serverId}/libraries/${libId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  syncServer: (id: number) =>
+    apiFetch<{ result: { eventsAdded: number; error?: string }; server: EmbyServerInfo }>(
+      `/api/servers/${id}/sync`,
+      { method: 'POST' },
+    ),
+  syncAll: () =>
+    apiFetch<{ results: Array<{ serverId: number; serverName: string; eventsAdded: number; error?: string }> }>(
+      '/api/servers/sync-all',
+      { method: 'POST' },
+    ),
+
+  getDashboard: () =>
+    apiFetch<DashboardData>(`/api/dashboard?tzOffset=${getLocalTzOffset()}`),
+  getHistory: (params: {
+    q?: string;
+    type?: string;
+    serverId?: string;
+    includeUndated?: boolean;
+    page?: number;
+  }) => {
+    const sp = new URLSearchParams({ tzOffset: String(getLocalTzOffset()) });
+    if (params.q) sp.set('q', params.q);
+    if (params.type && params.type !== 'all') sp.set('type', params.type);
+    if (params.serverId) sp.set('serverId', params.serverId);
+    if (params.includeUndated) sp.set('includeUndated', 'true');
+    if (params.page) sp.set('page', String(params.page));
+    return apiFetch<HistoryResponse>(`/api/history?${sp.toString()}`);
+  },
+  deleteHistory: (id: number) =>
+    apiFetch<{ ok: boolean }>(`/api/history/${id}`, { method: 'DELETE' }),
+  getStats: (year: string) =>
+    apiFetch<StatsResponse>(`/api/stats?year=${encodeURIComponent(year)}&tzOffset=${getLocalTzOffset()}`),
+};
