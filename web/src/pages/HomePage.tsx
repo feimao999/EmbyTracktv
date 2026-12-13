@@ -126,10 +126,6 @@ export function HomePage({
                     <span className="media-sub" title={subLine}>
                       {subLine}
                     </span>
-                    <div className="media-meta-row">
-                      <span>{item.serverName}</span>
-                      {item.runtimeMinutes > 0 && <span>{item.runtimeMinutes}m</span>}
-                    </div>
                   </div>
                 </article>
               );
@@ -167,9 +163,6 @@ export function HomePage({
                     {item.year ? `${item.year} · ` : ''}
                     {item.libraryName}
                   </span>
-                  <div className="media-meta-row">
-                    <span>{item.serverName}</span>
-                  </div>
                 </div>
               </article>
             ))}

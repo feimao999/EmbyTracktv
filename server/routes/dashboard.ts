@@ -24,6 +24,48 @@ function parseTzOffset(raw: unknown): number {
   return Math.max(-720, Math.min(840, Math.round(n)));
 }
 
+function calculateLongestStreak(sortedDayKeys: string[]): {
+  days: number;
+  startDate: string | null;
+  endDate: string | null;
+} {
+  if (sortedDayKeys.length === 0) return { days: 0, startDate: null, endDate: null };
+  let bestDays = 1;
+  let bestStart = sortedDayKeys[0];
+  let bestEnd = sortedDayKeys[0];
+
+  let curDays = 1;
+  let curStart = sortedDayKeys[0];
+  let prevMs = Date.parse(`${sortedDayKeys[0]}T00:00:00Z`);
+
+  for (let i = 1; i < sortedDayKeys.length; i++) {
+    const key = sortedDayKeys[i];
+    const ms = Date.parse(`${key}T00:00:00Z`);
+    if (ms - prevMs === 86_400_000) {
+      curDays++;
+    } else {
+      curDays = 1;
+      curStart = key;
+    }
+    if (curDays > bestDays || (curDays === bestDays && key > bestEnd)) {
+      bestDays = curDays;
+      bestStart = curStart;
+      bestEnd = key;
+    }
+    prevMs = ms;
+  }
+  return { days: bestDays, startDate: bestStart, endDate: bestEnd };
+}
+
+function getDecadeBucket(year: number | null): string | null {
+  if (!year || year < 1900) return null;
+  if (year >= 2020) return '2020s';
+  if (year >= 2010) return '2010s';
+  if (year >= 2000) return '2000s';
+  if (year >= 1990) return '1990s';
+  return '1980s 及以前';
+}
+
 function calculateStreak(dayKeys: Set<string>, tzOffsetMinutes: number): number {
   const nowShifted = new Date(Date.now() + tzOffsetMinutes * 60_000);
   const fmt = (d: Date) =>
@@ -545,9 +587,10 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       .prepare(`
         SELECT we.id, we.watched_at as watchedAt, we.date_known as dateKnown,
                we.runtime_minutes as runtimeMinutes, we.server_name as serverName,
+               we.source,
                m.id as mediaId, m.media_type as mediaType, m.canonical_key as canonicalKey,
                m.series_canonical_key as seriesCanonicalKey,
-               m.title, m.series_title as seriesTitle, m.genres_json as genresJson,
+               m.title, m.series_title as seriesTitle, m.year,
                m.poster_path as posterPath, m.poster_source_json as posterSourceJson
         FROM watch_events we
         LEFT JOIN emby_libraries el ON el.id = we.library_db_id
@@ -560,13 +603,14 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       dateKnown: number;
       runtimeMinutes: number;
       serverName: string;
+      source: string;
       mediaId: number;
       mediaType: 'movie' | 'episode';
       canonicalKey: string;
       seriesCanonicalKey: string | null;
       title: string;
       seriesTitle: string | null;
-      genresJson: string;
+      year: number | null;
       posterPath: string | null;
       posterSourceJson: string | null;
     }>;
@@ -586,20 +630,30 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
     let totalMinutes = 0;
     let movieCount = 0;
     let episodeCount = 0;
+    let rewatchCount = 0;
+    let datedWatches = 0;
+    let datedMinutes = 0;
+
     const uniqueMovies = new Set<string>();
     const uniqueShows = new Set<string>();
     const dayMap = new Map<string, { count: number; minutes: number }>();
     const monthMap = new Map<string, { watches: number; minutes: number; movies: number; episodes: number }>();
-    const genreMap = new Map<string, { count: number; minutes: number }>();
-    const serverMap = new Map<string, { count: number; minutes: number }>();
     const showMap = new Map<
       string,
       { seriesTitle: string; episodes: number; minutes: number; posterUrl: string | null }
     >();
 
+    const WEEKDAY_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+    const weekdays = WEEKDAY_LABELS.map((label, index) => ({ index, label, count: 0, minutes: 0 }));
+    const hours = Array.from({ length: 24 }, (_, hour) => ({ hour, count: 0, minutes: 0 }));
+
+    const DECADE_ORDER = ['2020s', '2010s', '2000s', '1990s', '1980s 及以前'];
+    const decadeMap = new Map<string, { count: number; minutes: number }>();
+
     for (const r of filtered) {
       const mins = r.runtimeMinutes || 0;
       totalMinutes += mins;
+      if (r.source === 'emby_rewatch') rewatchCount++;
 
       if (r.mediaType === 'movie') {
         movieCount++;
@@ -621,26 +675,18 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
         showMap.set(skey, curShow);
       }
 
-      const srvName = r.serverName || '未知服务器';
-      const curSrv = serverMap.get(srvName) || { count: 0, minutes: 0 };
-      curSrv.count++;
-      curSrv.minutes += mins;
-      serverMap.set(srvName, curSrv);
-
-      try {
-        const genres = JSON.parse(r.genresJson || '[]') as string[];
-        for (const g of genres) {
-          if (!g) continue;
-          const curG = genreMap.get(g) || { count: 0, minutes: 0 };
-          curG.count++;
-          curG.minutes += mins;
-          genreMap.set(g, curG);
-        }
-      } catch {
-        // Ignore malformed JSON
+      const decade = getDecadeBucket(r.year);
+      if (decade) {
+        const curD = decadeMap.get(decade) || { count: 0, minutes: 0 };
+        curD.count++;
+        curD.minutes += mins;
+        decadeMap.set(decade, curD);
       }
 
       if (r.localDate) {
+        datedWatches++;
+        datedMinutes += mins;
+
         const curDay = dayMap.get(r.localDate) || { count: 0, minutes: 0 };
         curDay.count++;
         curDay.minutes += mins;
@@ -653,30 +699,72 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
         if (r.mediaType === 'movie') curMonth.movies++;
         else curMonth.episodes++;
         monthMap.set(monthKey, curMonth);
+
+        const rawMs = Date.parse(r.watchedAt);
+        if (!Number.isNaN(rawMs)) {
+          const shifted = new Date(rawMs + tzOffset * 60_000);
+          const wdIdx = (shifted.getUTCDay() + 6) % 7; // 0=Mon..6=Sun
+          weekdays[wdIdx].count++;
+          weekdays[wdIdx].minutes += mins;
+
+          const hr = shifted.getUTCHours();
+          hours[hr].count++;
+          hours[hr].minutes += mins;
+        }
       }
     }
 
     const availableYears = Array.from(yearsSet).sort((a, b) => b.localeCompare(a));
-    const heatmap = Array.from(dayMap.entries())
-      .map(([date, info]) => ({ date, count: info.count, minutes: info.minutes }))
-      .sort((a, b) => a.date.localeCompare(b.date));
+    const sortedDayKeys = Array.from(dayMap.keys()).sort((a, b) => a.localeCompare(b));
+    const longestStreak = calculateLongestStreak(sortedDayKeys);
+    const currentStreak = calculateStreak(new Set(dayMap.keys()), tzOffset);
+
+    let bingeDay: { date: string; count: number; minutes: number } | null = null;
+    for (const [date, info] of dayMap.entries()) {
+      if (
+        !bingeDay ||
+        info.minutes > bingeDay.minutes ||
+        (info.minutes === bingeDay.minutes && info.count > bingeDay.count) ||
+        (info.minutes === bingeDay.minutes && info.count === bingeDay.count && date > bingeDay.date)
+      ) {
+        bingeDay = { date, count: info.count, minutes: info.minutes };
+      }
+    }
+
+    // Best 2-hour contiguous peak window across 24h
+    let peakHourRange: string | null = null;
+    if (datedWatches > 0) {
+      let bestStart = 0;
+      let bestSum = -1;
+      for (let h = 0; h < 24; h++) {
+        const sum = hours[h].count + hours[(h + 1) % 24].count;
+        if (sum > bestSum) {
+          bestSum = sum;
+          bestStart = h;
+        }
+      }
+      if (bestSum > 0) {
+        const endH = (bestStart + 2) % 24;
+        peakHourRange = `${String(bestStart).padStart(2, '0')}:00–${String(endH).padStart(2, '0')}:00`;
+      }
+    }
 
     const monthly = Array.from(monthMap.entries())
       .map(([month, info]) => ({ month, ...info }))
       .sort((a, b) => a.month.localeCompare(b.month))
       .slice(-12);
 
-    const genres = Array.from(genreMap.entries())
-      .map(([name, info]) => ({ name, ...info }))
-      .sort((a, b) => b.minutes - a.minutes)
-      .slice(0, 12);
+    const decades = DECADE_ORDER.filter((label) => decadeMap.has(label)).map((label) => ({
+      label,
+      ...decadeMap.get(label)!,
+    }));
 
-    const servers = Array.from(serverMap.entries())
-      .map(([name, info]) => ({ name, ...info }))
-      .sort((a, b) => b.count - a.count);
-
-    const topShows = Array.from(showMap.values())
+    const showsAll = Array.from(showMap.values());
+    const topShowsByEpisodes = [...showsAll]
       .sort((a, b) => b.episodes - a.episodes || b.minutes - a.minutes)
+      .slice(0, 10);
+    const topShowsByMinutes = [...showsAll]
+      .sort((a, b) => b.minutes - a.minutes || b.episodes - a.episodes)
       .slice(0, 10);
 
     res.json({
@@ -691,11 +779,22 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
         uniqueShows: uniqueShows.size,
         activeDays: dayMap.size,
       },
-      heatmap,
+      highlights: {
+        longestStreak,
+        currentStreak,
+        bingeDay,
+        avgItemsPerActiveDay: dayMap.size > 0 ? Number((datedWatches / dayMap.size).toFixed(1)) : 0,
+        avgMinutesPerActiveDay: dayMap.size > 0 ? Math.round(datedMinutes / dayMap.size) : 0,
+        rewatchCount,
+      },
       monthly,
-      genres,
-      servers,
-      topShows,
+      weekdays,
+      hours,
+      peakHourRange,
+      decades,
+      topShows: topShowsByEpisodes,
+      topShowsByEpisodes,
+      topShowsByMinutes,
       libraries: getUserLibrariesFlat(database, userId),
     });
   });

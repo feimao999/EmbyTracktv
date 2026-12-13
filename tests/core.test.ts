@@ -310,7 +310,7 @@ test('end-to-end v1.3: 10m default sync, no history import, server edit, user de
     // 1. Health & version check
     const health = await admin.request('/api/health');
     assert.equal(health.status, 200);
-    assert.equal(health.json.version, '1.3.0');
+    assert.equal(health.json.version, '1.4.0');
 
     // 2. Register local admin
     const reg = await admin.request('/api/auth/register', {
@@ -412,6 +412,18 @@ test('end-to-end v1.3: 10m default sync, no history import, server edit, user de
     assert.equal(hist.status, 200);
     assert.equal(hist.json.total, 1);
     assert.deepEqual(hist.json.availableYears, ['2026']);
+
+    const stats = await admin.request('/api/stats?year=all&tzOffset=480');
+    assert.equal(stats.status, 200);
+    assert.equal(stats.json.highlights.longestStreak.days, 1);
+    assert.equal(stats.json.highlights.bingeDay.date, '2026-12-12');
+    assert.equal(stats.json.highlights.rewatchCount, 1);
+    assert.equal(stats.json.weekdays.length, 7);
+    assert.equal(stats.json.hours.length, 24);
+    assert(stats.json.peakHourRange);
+    assert.equal(stats.json.decades[0].label, '2010s');
+    assert(Array.isArray(stats.json.topShowsByEpisodes));
+    assert(Array.isArray(stats.json.topShowsByMinutes));
 
     // 8. Deleting another user wipes all their servers & watch events cleanly
     const mediaRow = database.db.prepare('SELECT id FROM media_items LIMIT 1').get() as { id: number };

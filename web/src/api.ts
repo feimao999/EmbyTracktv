@@ -170,6 +170,13 @@ export interface HistoryResponse {
   libraries: LibraryInfo[];
 }
 
+export interface TopShowStat {
+  seriesTitle: string;
+  episodes: number;
+  minutes: number;
+  posterUrl: string | null;
+}
+
 export interface StatsResponse {
   year: string;
   availableYears: string[];
@@ -182,11 +189,22 @@ export interface StatsResponse {
     uniqueShows: number;
     activeDays: number;
   };
-  heatmap: HeatmapPoint[];
+  highlights: {
+    longestStreak: { days: number; startDate: string | null; endDate: string | null };
+    currentStreak: number;
+    bingeDay: { date: string; count: number; minutes: number } | null;
+    avgItemsPerActiveDay: number;
+    avgMinutesPerActiveDay: number;
+    rewatchCount: number;
+  };
   monthly: Array<{ month: string; watches: number; minutes: number; movies: number; episodes: number }>;
-  genres: Array<{ name: string; count: number; minutes: number }>;
-  servers: Array<{ name: string; count: number; minutes: number }>;
-  topShows: Array<{ seriesTitle: string; episodes: number; minutes: number; posterUrl: string | null }>;
+  weekdays: Array<{ index: number; label: string; count: number; minutes: number }>;
+  hours: Array<{ hour: number; count: number; minutes: number }>;
+  peakHourRange: string | null;
+  decades: Array<{ label: string; count: number; minutes: number }>;
+  topShows: TopShowStat[];
+  topShowsByEpisodes: TopShowStat[];
+  topShowsByMinutes: TopShowStat[];
   libraries: LibraryInfo[];
 }
 

@@ -1,6 +1,10 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Download,
   Film,
   Layers,
@@ -18,7 +22,7 @@ import {
   WatchEventItem,
 } from '../api';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { Heatmap } from '../components/Heatmap';
+import { YearCalendar } from '../components/YearCalendar';
 
 interface HistoryPageProps {
   refreshSignal: number;
@@ -54,10 +58,12 @@ function parseYmdHeader(ymd: string): { dayNum: string; weekday: string; monthLa
 }
 
 export function HistoryPage({ refreshSignal, onDataChanged }: HistoryPageProps) {
+  const currentYear = new Date().getFullYear();
   const [query, setQuery] = useState('');
   const [submittedQ, setSubmittedQ] = useState('');
   const [mediaType, setMediaType] = useState<'all' | 'episode' | 'movie'>('all');
-  const [heatmapYear, setHeatmapYear] = useState('all');
+  const [calendarYear, setCalendarYear] = useState<number>(currentYear);
+  const [calendarOpen, setCalendarOpen] = useState(true);
   const [selectedDate, setSelectedDate] = useState<string>('');
   const [page, setPage] = useState(1);
   const [data, setData] = useState<HistoryResponse | null>(null);
@@ -82,6 +88,15 @@ export function HistoryPage({ refreshSignal, onDataChanged }: HistoryPageProps) 
   useEffect(() => {
     void load();
   }, [load, refreshSignal]);
+
+  const selectableYears = useMemo(() => {
+    const set = new Set<number>([currentYear, calendarYear]);
+    for (const y of data?.availableYears || []) {
+      const n = Number(y);
+      if (Number.isFinite(n) && n >= 1970) set.add(n);
+    }
+    return Array.from(set).sort((a, b) => b - a);
+  }, [data, currentYear, calendarYear]);
 
   const grouped = useMemo(() => {
     const items = data?.items || [];
@@ -117,7 +132,6 @@ export function HistoryPage({ refreshSignal, onDataChanged }: HistoryPageProps) 
   };
 
   const totalPages = data ? Math.max(1, Math.ceil(data.total / data.limit)) : 1;
-  const availableYears = data?.availableYears || [];
 
   return (
     <div>
@@ -172,13 +186,13 @@ export function HistoryPage({ refreshSignal, onDataChanged }: HistoryPageProps) 
         </div>
       </div>
 
-      {/* Interactive yearly / 365-day heatmap calendar for date filtering */}
-      <section className="card section" aria-label="观影日历热力图">
-        <div className="section-header" style={{ marginBlockEnd: '0.55rem' }}>
+      {/* 12-month interactive heatmap calendar */}
+      <section className="card section" aria-label="年度观影日历">
+        <div className="section-header" style={{ marginBlockEnd: calendarOpen ? '0.75rem' : 0 }}>
           <h2 className="section-title">
-            <Calendar size={18} /> {heatmapYear === 'all' ? '近 365 天观影热力图' : `${heatmapYear} 年观影热力图`}
+            <Calendar size={18} /> {calendarYear} 年观影日历
           </h2>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
             {selectedDate && (
               <button
                 type="button"
@@ -188,35 +202,65 @@ export function HistoryPage({ refreshSignal, onDataChanged }: HistoryPageProps) 
                   setSelectedDate('');
                 }}
               >
-                <X size={14} /> 清除日期筛选（{selectedDate}）
+                <X size={14} /> 清除筛选（{selectedDate}）
               </button>
             )}
-            <select
-              aria-label="选择热力图年份"
-              className="select"
-              style={{ inlineSize: 'auto', minInlineSize: '124px', minBlockSize: '36px', paddingBlock: '0.3rem' }}
-              value={heatmapYear}
-              onChange={(e) => setHeatmapYear(e.target.value)}
+
+            <div className="year-stepper" role="group" aria-label="切换年份">
+              <button
+                type="button"
+                className="btn btn-icon btn-sm"
+                aria-label="上一年"
+                onClick={() => setCalendarYear((y) => y - 1)}
+              >
+                <ChevronLeft size={15} />
+              </button>
+              <select
+                aria-label="选择年份"
+                className="select year-select"
+                value={calendarYear}
+                onChange={(e) => setCalendarYear(Number(e.target.value))}
+              >
+                {selectableYears.map((y) => (
+                  <option key={y} value={y}>
+                    {y} 年
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn btn-icon btn-sm"
+                aria-label="下一年"
+                disabled={calendarYear >= currentYear}
+                onClick={() => setCalendarYear((y) => Math.min(currentYear, y + 1))}
+              >
+                <ChevronRight size={15} />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              className="btn btn-sm"
+              aria-expanded={calendarOpen}
+              onClick={() => setCalendarOpen((v) => !v)}
             >
-              <option value="all">近 365 天</option>
-              {availableYears.map((y) => (
-                <option key={y} value={y}>
-                  {y} 年
-                </option>
-              ))}
-            </select>
+              {calendarOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+              <span>{calendarOpen ? '收起' : '展开'}</span>
+            </button>
           </div>
         </div>
 
-        <Heatmap
-          points={data?.calendarCounts || []}
-          year={heatmapYear}
-          selectedDate={selectedDate}
-          onSelectDate={(ymd) => {
-            setPage(1);
-            setSelectedDate((cur) => (cur === ymd ? '' : ymd));
-          }}
-        />
+        {calendarOpen && (
+          <YearCalendar
+            year={calendarYear}
+            points={data?.calendarCounts || []}
+            selectedDate={selectedDate}
+            onSelectDate={(ymd) => {
+              setPage(1);
+              setSelectedDate((cur) => (cur === ymd ? '' : ymd));
+            }}
+          />
+        )}
       </section>
 
       <div className="filter-bar">
