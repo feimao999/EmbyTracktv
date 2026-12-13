@@ -311,7 +311,7 @@ test('end-to-end v1.3: 10m default sync, no history import, server edit, user de
     // 1. Health & version check
     const health = await admin.request('/api/health');
     assert.equal(health.status, 200);
-    assert.equal(health.json.version, '1.5.1');
+    assert.equal(health.json.version, '1.5.2');
 
     // 2. Register local admin
     const reg = await admin.request('/api/auth/register', {
@@ -397,7 +397,9 @@ test('end-to-end v1.3: 10m default sync, no history import, server edit, user de
     assert.equal(dash.json.latest[0].title, '沙丘2');
     assert(dash.json.latest[0].posterUrl);
 
-    // 6. Verify lazy on-demand image caching works
+    // 6. Verify lazy on-demand image caching works with content-hashed version query (?v=...)
+    assert.match(dash.json.upNext[0].posterUrl, /\?v=[a-f0-9]{12}$/);
+    assert.match(dash.json.latest[0].posterUrl, /\?v=[a-f0-9]{12}$/);
     const posterResp = await admin.request(dash.json.upNext[0].posterUrl);
     assert.equal(posterResp.status, 200);
     const latestPosterResp = await admin.request(dash.json.latest[0].posterUrl);

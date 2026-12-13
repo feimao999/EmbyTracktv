@@ -4,6 +4,7 @@ import { Router } from 'express';
 import { AppConfig } from '../config.js';
 import { AppDatabase } from '../db.js';
 import { AuthedRequest, requireAuth } from '../auth.js';
+import { sha256Hex } from '../crypto.js';
 import { ensureLatestItemPoster, ensureMediaImage } from '../images.js';
 
 const VISIBLE_LIBRARY_CLAUSE = '(we.library_db_id IS NULL OR el.is_visible = 1)';
@@ -83,16 +84,31 @@ function calculateStreak(dayKeys: Set<string>, tzOffsetMinutes: number): number 
   return streak;
 }
 
+function imageVersionToken(sourceJson: unknown, cachedPath: unknown): string {
+  const key = String(sourceJson || cachedPath || '');
+  return key ? sha256Hex(key).slice(0, 12) : '';
+}
+
 function mediaPosterUrl(row: Record<string, unknown>, idField = 'mediaId'): string | null {
   if (row.posterPath || row.posterSourceJson) {
-    return `/api/media/${row[idField]}/image/poster`;
+    const v = imageVersionToken(row.posterSourceJson, row.posterPath);
+    return `/api/media/${row[idField]}/image/poster${v ? `?v=${v}` : ''}`;
   }
   return null;
 }
 
 function mediaBackdropUrl(row: Record<string, unknown>, idField = 'mediaId'): string | null {
   if (row.backdropPath || row.backdropSourceJson) {
-    return `/api/media/${row[idField]}/image/backdrop`;
+    const v = imageVersionToken(row.backdropSourceJson, row.backdropPath);
+    return `/api/media/${row[idField]}/image/backdrop${v ? `?v=${v}` : ''}`;
+  }
+  return null;
+}
+
+function latestPosterUrl(row: Record<string, unknown>): string | null {
+  if (row.posterPath || row.posterSourceJson) {
+    const v = imageVersionToken(row.posterSourceJson, row.posterPath);
+    return `/api/latest/${row.id}/poster${v ? `?v=${v}` : ''}`;
   }
   return null;
 }
@@ -267,7 +283,7 @@ function getDeduplicatedLatest(database: AppDatabase, userId: number) {
       serverName: row.serverName,
       libraryId: Number(row.libraryId),
       libraryName: row.libraryName,
-      posterUrl: row.posterPath || row.posterSourceJson ? `/api/latest/${row.id}/poster` : null,
+      posterUrl: latestPosterUrl(row),
     });
     if (result.length >= 12) break;
   }
@@ -306,7 +322,10 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       res.status(404).end();
       return;
     }
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader(
+      'Cache-Control',
+      req.query.v ? 'private, max-age=604800' : 'private, max-age=300, must-revalidate',
+    );
     res.sendFile(filename, { root: config.posterDir });
   });
 
@@ -322,7 +341,10 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       res.status(404).end();
       return;
     }
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader(
+      'Cache-Control',
+      req.query.v ? 'private, max-age=604800' : 'private, max-age=300, must-revalidate',
+    );
     res.sendFile(filename, { root: config.posterDir });
   });
 
@@ -662,7 +684,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
         episodeCount++;
         const skey = r.seriesCanonicalKey || r.seriesTitle || r.title;
         uniqueShows.add(skey);
-        const pUrl = r.posterPath || r.posterSourceJson ? `/api/media/${r.mediaId}/image/poster` : null;
+        const pUrl = mediaPosterUrl(r as unknown as Record<string, unknown>);
         const curShow = showMap.get(skey) || {
           seriesTitle: r.seriesTitle || r.title,
           episodes: 0,

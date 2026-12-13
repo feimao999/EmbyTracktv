@@ -310,7 +310,7 @@ async function runSyncEmbyServer(
         embyItemId: posterTargetId,
         imageType: 'Primary',
         maxWidth: 360,
-        cacheKey: `emby:poster:${iden.seriesCanonicalKey || iden.canonicalKey}`,
+        cacheKey: `emby:poster:${server.id}:${posterTargetId}:${iden.seriesCanonicalKey || iden.canonicalKey}`,
         tmdbType: iden.mediaType === 'movie' ? 'movie' : 'tv',
         tmdbId: iden.tmdbId || undefined,
       };
@@ -638,12 +638,13 @@ async function runSyncEmbyServer(
           const tmdbId = getProviderId(item.ProviderIds, 'tmdb', 'themoviedb');
           const runtime = item.RunTimeTicks ? Math.max(0, Math.round(item.RunTimeTicks / 10_000_000 / 60)) : 0;
           const dateAdded = normalizeIsoDate(item.DateCreated) || null;
+          const latestImgId = item.Type === 'Episode' && item.SeriesId ? item.SeriesId : item.Id;
           const posterSource: ImageSourceRef = {
             serverId: server.id,
-            embyItemId: item.Type === 'Episode' && item.SeriesId ? item.SeriesId : item.Id,
+            embyItemId: latestImgId,
             imageType: 'Primary',
             maxWidth: 360,
-            cacheKey: `emby:latest:${cKey}`,
+            cacheKey: `emby:latest:${server.id}:${latestImgId}:${cKey}`,
             tmdbType: mType === 'movie' ? 'movie' : 'tv',
             tmdbId: tmdbId || undefined,
           };
