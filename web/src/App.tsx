@@ -33,7 +33,7 @@ export function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [adminSettings, setAdminSettings] = useState<AdminSettings | undefined>();
   const [providers, setProviders] = useState<AuthProvidersInfo | null>(null);
-  const [version, setVersion] = useState('1.4.1');
+  const [version, setVersion] = useState('1.4.2');
   const [repoUrl, setRepoUrl] = useState('https://github.com/feimao999/EmbyTracktv');
   const [authError, setAuthError] = useState<string | null>(null);
 

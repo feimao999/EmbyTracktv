@@ -65,12 +65,8 @@ export function HomePage({
             {data.upNext.map((item) => {
               const epCode = formatEpisodeCode(item.seasonNumber, item.episodeNumber);
               const mainTitle = item.mediaType === 'episode' ? item.seriesTitle || item.title : item.title;
-              const subLine =
-                item.mediaType === 'episode'
-                  ? `${epCode} ${item.title}`
-                  : item.year
-                    ? `${item.year} · 电影`
-                    : '电影';
+              const epTitle = item.mediaType === 'episode' && item.title && item.title !== mainTitle ? item.title : '';
+              const movieSub = item.year ? `${item.year} · 电影` : '电影';
 
               return (
                 <article key={`${item.kind}-${item.id}`} className="media-card">
@@ -88,9 +84,24 @@ export function HomePage({
                     <span className="media-title" title={mainTitle}>
                       {mainTitle}
                     </span>
-                    <span className="media-sub" title={subLine}>
-                      {subLine}
-                    </span>
+                    {item.mediaType === 'episode' ? (
+                      <>
+                        {epCode && (
+                          <span className="media-ep-code" title={epCode}>
+                            {epCode}
+                          </span>
+                        )}
+                        {epTitle && (
+                          <span className="media-sub" title={epTitle}>
+                            {epTitle}
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="media-sub" title={movieSub}>
+                        {movieSub}
+                      </span>
+                    )}
                   </div>
                 </article>
               );

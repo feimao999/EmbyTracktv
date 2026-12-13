@@ -63,7 +63,7 @@ export function HistoryPage({ refreshSignal, onDataChanged }: HistoryPageProps) 
   const [submittedQ, setSubmittedQ] = useState('');
   const [mediaType, setMediaType] = useState<'all' | 'episode' | 'movie'>('all');
   const [calendarYear, setCalendarYear] = useState<number>(currentYear);
-  const [calendarOpen, setCalendarOpen] = useState(true);
+  const [calendarOpen, setCalendarOpen] = useState(false);
   const [selectedDate, setSelectedDate] = useState<string>('');
   const [page, setPage] = useState(1);
   const [data, setData] = useState<HistoryResponse | null>(null);
@@ -230,37 +230,39 @@ export function HistoryPage({ refreshSignal, onDataChanged }: HistoryPageProps) 
               </button>
             )}
 
-            <div className="year-stepper" role="group" aria-label="切换年份">
-              <button
-                type="button"
-                className="btn btn-icon btn-sm"
-                aria-label="上一年"
-                onClick={() => setCalendarYear((y) => y - 1)}
-              >
-                <ChevronLeft size={15} />
-              </button>
-              <select
-                aria-label="选择年份"
-                className="select year-select"
-                value={calendarYear}
-                onChange={(e) => setCalendarYear(Number(e.target.value))}
-              >
-                {selectableYears.map((y) => (
-                  <option key={y} value={y}>
-                    {y} 年
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                className="btn btn-icon btn-sm"
-                aria-label="下一年"
-                disabled={calendarYear >= currentYear}
-                onClick={() => setCalendarYear((y) => Math.min(currentYear, y + 1))}
-              >
-                <ChevronRight size={15} />
-              </button>
-            </div>
+            {calendarOpen && (
+              <div className="year-stepper" role="group" aria-label="切换年份">
+                <button
+                  type="button"
+                  className="btn btn-icon btn-sm"
+                  aria-label="上一年"
+                  onClick={() => setCalendarYear((y) => y - 1)}
+                >
+                  <ChevronLeft size={15} />
+                </button>
+                <select
+                  aria-label="选择年份"
+                  className="select year-select"
+                  value={calendarYear}
+                  onChange={(e) => setCalendarYear(Number(e.target.value))}
+                >
+                  {selectableYears.map((y) => (
+                    <option key={y} value={y}>
+                      {y} 年
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-icon btn-sm"
+                  aria-label="下一年"
+                  disabled={calendarYear >= currentYear}
+                  onClick={() => setCalendarYear((y) => Math.min(currentYear, y + 1))}
+                >
+                  <ChevronRight size={15} />
+                </button>
+              </div>
+            )}
 
             <button
               type="button"

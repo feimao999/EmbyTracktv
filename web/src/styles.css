@@ -543,6 +543,14 @@ button {
   overflow: clip;
 }
 
+.media-ep-code {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+
 .media-sub {
   font-size: 0.78rem;
   color: var(--text-muted);
