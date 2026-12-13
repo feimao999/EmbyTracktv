@@ -135,46 +135,8 @@ export function HistoryPage({ refreshSignal, onDataChanged }: HistoryPageProps) 
 
   return (
     <div>
-      <div className="section-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem', flexWrap: 'wrap' }}>
-          <h1 style={{ margin: 0, fontSize: '1.25rem' }}>观影历史</h1>
-
-          <div className="segment-pills" role="group" aria-label="媒体类型切换">
-            <button
-              type="button"
-              className="segment-pill"
-              aria-pressed={mediaType === 'all'}
-              onClick={() => {
-                setPage(1);
-                setMediaType('all');
-              }}
-            >
-              <Layers size={14} /> 媒体
-            </button>
-            <button
-              type="button"
-              className="segment-pill"
-              aria-pressed={mediaType === 'episode'}
-              onClick={() => {
-                setPage(1);
-                setMediaType('episode');
-              }}
-            >
-              <Tv size={14} /> 剧集
-            </button>
-            <button
-              type="button"
-              className="segment-pill"
-              aria-pressed={mediaType === 'movie'}
-              onClick={() => {
-                setPage(1);
-                setMediaType('movie');
-              }}
-            >
-              <Film size={14} /> 电影
-            </button>
-          </div>
-        </div>
+      <div className="section-header" style={{ marginBlockEnd: '0.75rem' }}>
+        <h1 style={{ margin: 0, fontSize: '1.25rem' }}>观影历史</h1>
 
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
           <a href="/api/export?format=json" className="btn btn-sm" style={{ textDecoration: 'none' }}>
@@ -184,6 +146,68 @@ export function HistoryPage({ refreshSignal, onDataChanged }: HistoryPageProps) 
             <Download size={14} /> 导出 CSV
           </a>
         </div>
+      </div>
+
+      {/* Unified toolbar above calendar so filtered episodes sit directly beneath the calendar */}
+      <div className="history-toolbar">
+        <div className="segment-pills" role="group" aria-label="媒体类型切换">
+          <button
+            type="button"
+            className="segment-pill"
+            aria-pressed={mediaType === 'all'}
+            onClick={() => {
+              setPage(1);
+              setMediaType('all');
+            }}
+          >
+            <Layers size={14} /> 媒体
+          </button>
+          <button
+            type="button"
+            className="segment-pill"
+            aria-pressed={mediaType === 'episode'}
+            onClick={() => {
+              setPage(1);
+              setMediaType('episode');
+            }}
+          >
+            <Tv size={14} /> 剧集
+          </button>
+          <button
+            type="button"
+            className="segment-pill"
+            aria-pressed={mediaType === 'movie'}
+            onClick={() => {
+              setPage(1);
+              setMediaType('movie');
+            }}
+          >
+            <Film size={14} /> 电影
+          </button>
+        </div>
+
+        <search className="search-wrap">
+          <form onSubmit={handleSearch} className="input-row">
+            <label htmlFor="history-search" className="visually-hidden">
+              搜索片名或剧名
+            </label>
+            <input
+              id="history-search"
+              type="search"
+              className="input"
+              style={{ minBlockSize: '38px', paddingBlock: '0.35rem' }}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索电影或剧集名称..."
+              autoCorrect="off"
+              spellCheck={false}
+            />
+            <button type="submit" className="btn btn-primary btn-sm">
+              <Search size={15} />
+              <span>搜索</span>
+            </button>
+          </form>
+        </search>
       </div>
 
       {/* 12-month interactive heatmap calendar */}
@@ -262,30 +286,6 @@ export function HistoryPage({ refreshSignal, onDataChanged }: HistoryPageProps) 
           />
         )}
       </section>
-
-      <div className="filter-bar">
-        <search className="search-wrap">
-          <form onSubmit={handleSearch} className="input-row">
-            <label htmlFor="history-search" className="visually-hidden">
-              搜索片名或剧名
-            </label>
-            <input
-              id="history-search"
-              type="search"
-              className="input"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索电影或剧集名称..."
-              autoCorrect="off"
-              spellCheck={false}
-            />
-            <button type="submit" className="btn btn-primary">
-              <Search size={16} />
-              <span>搜索</span>
-            </button>
-          </form>
-        </search>
-      </div>
 
       {loading && !data ? (
         <div className="empty-state">加载中...</div>

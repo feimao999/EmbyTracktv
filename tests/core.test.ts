@@ -310,7 +310,7 @@ test('end-to-end v1.3: 10m default sync, no history import, server edit, user de
     // 1. Health & version check
     const health = await admin.request('/api/health');
     assert.equal(health.status, 200);
-    assert.equal(health.json.version, '1.4.0');
+    assert.equal(health.json.version, '1.4.1');
 
     // 2. Register local admin
     const reg = await admin.request('/api/auth/register', {

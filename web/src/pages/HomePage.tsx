@@ -1,8 +1,7 @@
-import { Clock, Film, Flame, PlayCircle, Plus, Sparkles, Tv } from 'lucide-react';
+import { Clock, Film, PlayCircle, Plus, Sparkles, Tv } from 'lucide-react';
 import {
   DashboardData,
   formatDateTime,
-  formatDuration,
   formatEpisodeCode,
   formatTimeShort,
 } from '../api';
@@ -44,40 +43,6 @@ export function HomePage({
           </button>
         </section>
       )}
-
-      <section className="kpi-grid" aria-label="核心观影统计">
-        <div className="kpi-card">
-          <span className="kpi-label">
-            <Clock size={14} /> 累计观影时长
-          </span>
-          <span className="kpi-value">{formatDuration(data.summary.totalMinutes)}</span>
-          <span className="kpi-sub">共 {data.summary.totalWatches} 次观看记录</span>
-        </div>
-
-        <div className="kpi-card">
-          <span className="kpi-label">
-            <Film size={14} /> 电影
-          </span>
-          <span className="kpi-value">{data.summary.movieCount}</span>
-          <span className="kpi-sub">含二刷累计次数</span>
-        </div>
-
-        <div className="kpi-card">
-          <span className="kpi-label">
-            <Tv size={14} /> 剧集
-          </span>
-          <span className="kpi-value">{data.summary.episodeCount} 集</span>
-          <span className="kpi-sub">跨越 {data.summary.uniqueShowsCount} 部剧集</span>
-        </div>
-
-        <div className="kpi-card">
-          <span className="kpi-label">
-            <Flame size={14} /> 近一年活跃
-          </span>
-          <span className="kpi-value">{data.summary.activeDays365} 天</span>
-          <span className="kpi-sub">当前连续观影 {data.summary.currentStreakDays} 天</span>
-        </div>
-      </section>
 
       <section className="section">
         <div className="section-header">

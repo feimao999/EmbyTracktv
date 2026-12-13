@@ -223,7 +223,7 @@ export function StatsPage({ refreshSignal }: StatsPageProps) {
                     <div className="vbar-track">
                       <div className="vbar-fill" style={{ blockSize: `${pct}%` }} />
                     </div>
-                    <span className="vbar-label">{showTick ? `${h.hour}h` : ''}</span>
+                    <span className="vbar-label">{showTick ? `${h.hour}点` : ''}</span>
                   </div>
                 );
               })}
