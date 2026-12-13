@@ -195,21 +195,36 @@ export function createSession(database: AppDatabase, userId: number): { token: s
   return { token, expiresAt };
 }
 
-export function setSessionCookie(res: Response, config: AppConfig, token: string, expiresAt: Date): void {
+export function shouldUseSecureCookie(req: Request, config: AppConfig): boolean {
+  if (typeof config.cookieSecure === 'boolean') return config.cookieSecure;
+  const proto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return Boolean(req.secure || proto === 'https');
+}
+
+export function setSessionCookie(
+  req: Request,
+  res: Response,
+  config: AppConfig,
+  token: string,
+  expiresAt: Date,
+): void {
   res.cookie(SESSION_COOKIE_NAME, token, {
     httpOnly: true,
     sameSite: 'lax',
-    secure: config.cookieSecure,
+    secure: shouldUseSecureCookie(req, config),
     expires: expiresAt,
     path: '/',
   });
 }
 
-export function clearSessionCookie(res: Response, config: AppConfig): void {
+export function clearSessionCookie(req: Request, res: Response, config: AppConfig): void {
   res.clearCookie(SESSION_COOKIE_NAME, {
     httpOnly: true,
     sameSite: 'lax',
-    secure: config.cookieSecure,
+    secure: shouldUseSecureCookie(req, config),
     path: '/',
   });
 }
@@ -575,13 +590,13 @@ export function attachAuthMiddleware(database: AppDatabase, config: AppConfig) {
     }
     const user = getUserFromSessionToken(database, token);
     if (!user) {
-      clearSessionCookie(res, config);
+      clearSessionCookie(req, res, config);
       next();
       return;
     }
     if (user.auth_provider === 'local' && !config.allowLocalAuthEnv) {
       deleteSession(database, token);
-      clearSessionCookie(res, config);
+      clearSessionCookie(req, res, config);
       next();
       return;
     }

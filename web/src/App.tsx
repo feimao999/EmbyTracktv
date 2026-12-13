@@ -34,7 +34,7 @@ export function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [adminSettings, setAdminSettings] = useState<AdminSettings | undefined>();
   const [providers, setProviders] = useState<AuthProvidersInfo | null>(null);
-  const [version, setVersion] = useState('1.5.0');
+  const [version, setVersion] = useState('1.5.1');
   const [repoUrl, setRepoUrl] = useState('https://github.com/feimao999/EmbyTracktv');
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -186,12 +186,15 @@ export function App() {
         }
         initialError={authError}
         onAuthenticated={async (loggedInUser) => {
-          setUser(loggedInUser);
           const me = await api.getMe().catch(() => null);
-          if (me) {
-            setUser(me.user);
-            setAdminSettings(me.adminSettings);
+          if (!me) {
+            const prov = await api.getProviders().catch(() => null);
+            if (prov) setProviders(prov);
+            throw new Error('账号验证通过，但浏览器未保存登录 Cookie，请刷新或检查浏览器 Cookie / 反向代理设置。');
           }
+          setAuthError(null);
+          setUser(me.user || loggedInUser);
+          setAdminSettings(me.adminSettings);
           navigateTab('home');
         }}
       />

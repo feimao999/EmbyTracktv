@@ -294,7 +294,7 @@ test('end-to-end v1.3: 10m default sync, no history import, server edit, user de
     posterDir,
     publicUrl: 'https://watch.example.com',
     appSecret: 'unit-test-secret-value-at-least-32-chars',
-    cookieSecure: false,
+    cookieSecure: 'auto',
     defaultSyncIntervalMinutes: 10,
     allowLocalAuthEnv: true,
     tmdbApiKeyEnv: '',
@@ -311,7 +311,7 @@ test('end-to-end v1.3: 10m default sync, no history import, server edit, user de
     // 1. Health & version check
     const health = await admin.request('/api/health');
     assert.equal(health.status, 200);
-    assert.equal(health.json.version, '1.5.0');
+    assert.equal(health.json.version, '1.5.1');
 
     // 2. Register local admin
     const reg = await admin.request('/api/auth/register', {
@@ -463,7 +463,7 @@ test('v1.5 security: local admin cannot be deleted, restart clears sessions, env
     posterDir,
     publicUrl: 'https://watch.example.com',
     appSecret: 'unit-test-secret-value-at-least-32-chars',
-    cookieSecure: false,
+    cookieSecure: 'auto',
     defaultSyncIntervalMinutes: 10,
     allowLocalAuthEnv: true,
     tmdbApiKeyEnv: '',
@@ -557,6 +557,24 @@ test('v1.5 security: local admin cannot be deleted, restart clears sessions, env
     });
     assert.equal(newLogin.status, 200);
     assert.equal(newLogin.json.user.isAdmin, true);
+
+    // Verify cookieSecure='auto': plain HTTP request must NOT set Secure flag even when PUBLIC_URL is https://
+    const rawHttpLogin = await fetch(`${srv3.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'rootadmin', password: 'newpassword123' }),
+    });
+    const httpCookie = rawHttpLogin.headers.get('set-cookie') || '';
+    assert.equal(httpCookie.includes('Secure'), false);
+
+    // Verify cookieSecure='auto': proxied HTTPS request DOES set Secure flag
+    const rawHttpsLogin = await fetch(`${srv3.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-Proto': 'https' },
+      body: JSON.stringify({ username: 'rootadmin', password: 'newpassword123' }),
+    });
+    const httpsCookie = rawHttpsLogin.headers.get('set-cookie') || '';
+    assert.equal(httpsCookie.includes('Secure'), true);
   } finally {
     srv3.server.close();
   }

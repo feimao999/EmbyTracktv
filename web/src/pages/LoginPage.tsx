@@ -6,7 +6,7 @@ import { BrandLogo } from '../components/BrandLogo';
 interface LoginPageProps {
   providers: AuthProvidersInfo;
   initialError?: string | null;
-  onAuthenticated: (user: UserProfile) => void;
+  onAuthenticated: (user: UserProfile) => Promise<void> | void;
 }
 
 export function LoginPage({ providers, initialError, onAuthenticated }: LoginPageProps) {
@@ -26,7 +26,7 @@ export function LoginPage({ providers, initialError, onAuthenticated }: LoginPag
       const res = isInitialSetup
         ? await api.register(username, password, displayName || undefined)
         : await api.login(username, password);
-      onAuthenticated(res.user);
+      await onAuthenticated(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : '操作失败');
     } finally {

@@ -21,7 +21,7 @@ export interface AppConfig {
   posterDir: string;
   publicUrl: string;
   appSecret: string;
-  cookieSecure: boolean;
+  cookieSecure: 'auto' | boolean;
   defaultSyncIntervalMinutes: number;
   allowLocalAuthEnv: boolean;
   resetLocalAdminPassword?: string;
@@ -63,7 +63,10 @@ export function loadConfig(): AppConfig {
   const host = process.env.HOST || '0.0.0.0';
   const publicUrl = (process.env.PUBLIC_URL || `http://localhost:${port}`).replace(/\/+$/, '');
   const appSecret = loadOrCreateSecret(dataDir, process.env.APP_SECRET);
-  const cookieSecure = parseBool(process.env.COOKIE_SECURE, publicUrl.startsWith('https://'));
+  const cookieSecureEnv = process.env.COOKIE_SECURE?.trim();
+  const cookieSecure: 'auto' | boolean = cookieSecureEnv
+    ? parseBool(cookieSecureEnv, false)
+    : 'auto';
 
   const envOidcDefaults: AppConfig['envOidcDefaults'] = {};
 

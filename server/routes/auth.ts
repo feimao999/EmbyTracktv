@@ -114,7 +114,7 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
 
       const user = registerInitialAdmin(database, config, username, password, displayName);
       const { token, expiresAt } = createSession(database, user.id);
-      setSessionCookie(res, config, token, expiresAt);
+      setSessionCookie(req, res, config, token, expiresAt);
       logger.info('auth', `初始本地管理员注册成功: ${user.username}`);
       res.status(201).json({ user: serializeUser(user) });
     } catch (err) {
@@ -141,14 +141,14 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
       return;
     }
     const { token, expiresAt } = createSession(database, user.id);
-    setSessionCookie(res, config, token, expiresAt);
+    setSessionCookie(req, res, config, token, expiresAt);
     logger.info('auth', `本地用户登录成功: ${user.username}`);
     res.json({ user: serializeUser(user) });
   });
 
   router.post('/logout', (req, res) => {
     deleteSession(database, req.cookies?.[SESSION_COOKIE_NAME] as string | undefined);
-    clearSessionCookie(res, config);
+    clearSessionCookie(req, res, config);
     res.json({ ok: true });
   });
 
@@ -379,7 +379,7 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
     try {
       const user = await completeOidcFlow(database, config, provider, code, state);
       const { token, expiresAt } = createSession(database, user.id);
-      setSessionCookie(res, config, token, expiresAt);
+      setSessionCookie(req, res, config, token, expiresAt);
       logger.info('oidc', `${pid} OIDC 登录成功: ${user.username}`);
       res.redirect('/');
     } catch (err) {
