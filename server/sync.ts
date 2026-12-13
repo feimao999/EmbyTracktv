@@ -267,7 +267,6 @@ async function runSyncEmbyServer(
     const token = decryptSecret(server.token_enc, config.appSecret);
     const libraries = await refreshServerLibraries(database, config, server);
     const enabledLibraries = libraries.filter((l) => l.sync_enabled === 1);
-    const shouldImportInitial = server.import_history === 1;
 
     // Fetch authoritative global Resume & NextUp order from Emby ONCE (exact nas-tools-new order!)
     const [globalResume, globalNextUp] = await Promise.all([
@@ -536,21 +535,7 @@ async function runSyncEmbyServer(
             const prevPlayedMs = parseIsoTimeMs(prevState?.last_played_date);
 
             if (isInitialSync) {
-              if (shouldImportInitial) {
-                if (lastPlayedIso) {
-                  if (insertWatchEventIfNotDup(mediaItem, library, lastPlayedIso, 1, 'initial_import')) {
-                    eventsAdded++;
-                  }
-                } else {
-                  insertWatchEventIfNotDup(
-                    mediaItem,
-                    library,
-                    new Date().toISOString(),
-                    0,
-                    'initial_import_undated',
-                  );
-                }
-              }
+              // Baseline only: never import past Emby history; only start recording newly watched items after binding.
             } else {
               const newlyPlayed = !prevState || prevState.is_played === 0;
               const playCountIncreased = Boolean(prevState && playCount > prevState.play_count);
@@ -562,9 +547,8 @@ async function runSyncEmbyServer(
 
               if (newlyPlayed || playCountIncreased || playedDateAdvanced) {
                 const eventIso = lastPlayedIso || new Date().toISOString();
-                const dateKnown = lastPlayedIso || newlyPlayed ? 1 : 0;
                 const source = newlyPlayed ? 'emby_poll' : 'emby_rewatch';
-                if (insertWatchEventIfNotDup(mediaItem, library, eventIso, dateKnown, source)) {
+                if (insertWatchEventIfNotDup(mediaItem, library, eventIso, 1, source)) {
                   eventsAdded++;
                 }
               }

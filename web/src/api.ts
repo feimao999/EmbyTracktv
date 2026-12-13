@@ -166,6 +166,7 @@ export interface HistoryResponse {
   limit: number;
   items: WatchEventItem[];
   calendarCounts: HeatmapPoint[];
+  availableYears?: string[];
   libraries: LibraryInfo[];
 }
 
@@ -287,7 +288,6 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   updateAdminSettings: (payload: {
-    localAuthEnabled?: boolean;
     syncIntervalMinutes?: number;
     authentik?: Partial<AdminOidcAuthentik> & { clientSecret?: string };
     google?: Partial<AdminOidcGoogle> & { clientSecret?: string };
@@ -302,6 +302,11 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ isAdmin }),
     }),
+  deleteAdminUser: (id: number) =>
+    apiFetch<{ ok: boolean; deletedWatchEvents: number; deletedServers: number }>(
+      `/api/auth/admin/users/${id}`,
+      { method: 'DELETE' },
+    ),
 
   getServers: () => apiFetch<{ servers: EmbyServerInfo[] }>('/api/servers'),
   getSyncStatus: () => apiFetch<{ syncing: boolean; syncingServerIds: number[] }>('/api/servers/sync-status'),
@@ -315,7 +320,20 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  updateServer: (id: number, payload: { name?: string; enabled?: boolean }) =>
+  updateServer: (
+    id: number,
+    payload: {
+      name?: string;
+      enabled?: boolean;
+      baseUrl?: string;
+      authMode?: 'user_token' | 'api_key';
+      username?: string;
+      password?: string;
+      apiKey?: string;
+      embyUserId?: string;
+      embyUsername?: string;
+    },
+  ) =>
     apiFetch<{ server: EmbyServerInfo }>(`/api/servers/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
@@ -346,7 +364,6 @@ export const api = {
     type?: string;
     serverId?: string;
     date?: string;
-    includeUndated?: boolean;
     page?: number;
   }) => {
     const sp = new URLSearchParams({ tzOffset: String(getLocalTzOffset()) });
@@ -354,7 +371,6 @@ export const api = {
     if (params.type && params.type !== 'all') sp.set('type', params.type);
     if (params.serverId) sp.set('serverId', params.serverId);
     if (params.date) sp.set('date', params.date);
-    if (params.includeUndated) sp.set('includeUndated', 'true');
     if (params.page) sp.set('page', String(params.page));
     return apiFetch<HistoryResponse>(`/api/history?${sp.toString()}`);
   },

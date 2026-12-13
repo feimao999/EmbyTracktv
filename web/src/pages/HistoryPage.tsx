@@ -1,7 +1,6 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  ChevronLeft,
-  ChevronRight,
+  Calendar,
   Download,
   Film,
   Layers,
@@ -19,31 +18,18 @@ import {
   WatchEventItem,
 } from '../api';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { LibraryFilterBar } from '../components/LibraryFilterBar';
+import { Heatmap } from '../components/Heatmap';
 
 interface HistoryPageProps {
   refreshSignal: number;
-  onLibraryChanged: () => void;
+  onDataChanged: () => void;
 }
 
-const WEEKDAY_SHORT = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 const WEEKDAY_FULL = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
 const MONTH_CN = [
   '一月', '二月', '三月', '四月', '五月', '六月',
   '七月', '八月', '九月', '十月', '十一月', '十二月',
 ];
-
-function fmtLocalYmd(d: Date): string {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-
-function getMondayOfWeek(base: Date): Date {
-  const d = new Date(base.getFullYear(), base.getMonth(), base.getDate());
-  const day = d.getDay(); // 0=Sun..6=Sat
-  const diff = day === 0 ? -6 : 1 - day;
-  d.setDate(d.getDate() + diff);
-  return d;
-}
 
 function parseYmdHeader(ymd: string): { dayNum: string; weekday: string; monthLabel: string; badge: string } | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return null;
@@ -67,19 +53,16 @@ function parseYmdHeader(ymd: string): { dayNum: string; weekday: string; monthLa
   };
 }
 
-export function HistoryPage({ refreshSignal, onLibraryChanged }: HistoryPageProps) {
+export function HistoryPage({ refreshSignal, onDataChanged }: HistoryPageProps) {
   const [query, setQuery] = useState('');
   const [submittedQ, setSubmittedQ] = useState('');
   const [mediaType, setMediaType] = useState<'all' | 'episode' | 'movie'>('all');
+  const [heatmapYear, setHeatmapYear] = useState('all');
   const [selectedDate, setSelectedDate] = useState<string>('');
-  const [weekAnchor, setWeekAnchor] = useState<Date>(() => getMondayOfWeek(new Date()));
-  const [includeUndated, setIncludeUndated] = useState(false);
   const [page, setPage] = useState(1);
   const [data, setData] = useState<HistoryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [deleteTarget, setDeleteTarget] = useState<WatchEventItem | null>(null);
-
-  const todayYmd = useMemo(() => fmtLocalYmd(new Date()), []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -88,44 +71,17 @@ export function HistoryPage({ refreshSignal, onLibraryChanged }: HistoryPageProp
         q: submittedQ,
         type: mediaType,
         date: selectedDate || undefined,
-        includeUndated,
         page,
       });
       setData(res);
     } finally {
       setLoading(false);
     }
-  }, [submittedQ, mediaType, selectedDate, includeUndated, page]);
+  }, [submittedQ, mediaType, selectedDate, page]);
 
   useEffect(() => {
     void load();
   }, [load, refreshSignal]);
-
-  const calendarMap = useMemo(() => {
-    const map = new Map<string, { count: number; minutes: number }>();
-    for (const pt of data?.calendarCounts || []) {
-      map.set(pt.date, { count: pt.count, minutes: pt.minutes });
-    }
-    return map;
-  }, [data]);
-
-  const weekDays = useMemo(() => {
-    return Array.from({ length: 7 }, (_, i) => {
-      const d = new Date(weekAnchor);
-      d.setDate(d.getDate() + i);
-      const ymd = fmtLocalYmd(d);
-      const info = calendarMap.get(ymd);
-      return {
-        ymd,
-        dow: WEEKDAY_SHORT[d.getDay()],
-        dayNum: d.getDate(),
-        monthNum: `${d.getMonth() + 1}月`,
-        count: info?.count ?? 0,
-        minutes: info?.minutes ?? 0,
-        isToday: ymd === todayYmd,
-      };
-    });
-  }, [weekAnchor, calendarMap, todayYmd]);
 
   const grouped = useMemo(() => {
     const items = data?.items || [];
@@ -133,7 +89,7 @@ export function HistoryPage({ refreshSignal, onLibraryChanged }: HistoryPageProp
     const map = new Map<string, { dateKey: string; items: WatchEventItem[]; totalMinutes: number }>();
 
     for (const item of items) {
-      const key = item.localDate || '未记录日期（手动标记已看）';
+      const key = item.localDate || '未知日期';
       let g = map.get(key);
       if (!g) {
         g = { dateKey: key, items: [], totalMinutes: 0 };
@@ -146,14 +102,6 @@ export function HistoryPage({ refreshSignal, onLibraryChanged }: HistoryPageProp
     return groups;
   }, [data]);
 
-  const shiftWeek = (deltaWeeks: number) => {
-    setWeekAnchor((prev) => {
-      const next = new Date(prev);
-      next.setDate(next.getDate() + deltaWeeks * 7);
-      return next;
-    });
-  };
-
   const handleSearch = (e: FormEvent) => {
     e.preventDefault();
     setPage(1);
@@ -165,10 +113,11 @@ export function HistoryPage({ refreshSignal, onLibraryChanged }: HistoryPageProp
     await api.deleteHistory(deleteTarget.id);
     setDeleteTarget(null);
     await load();
-    onLibraryChanged();
+    onDataChanged();
   };
 
   const totalPages = data ? Math.max(1, Math.ceil(data.total / data.limit)) : 1;
+  const availableYears = data?.availableYears || [];
 
   return (
     <div>
@@ -223,68 +172,52 @@ export function HistoryPage({ refreshSignal, onLibraryChanged }: HistoryPageProp
         </div>
       </div>
 
-      {data && (
-        <LibraryFilterBar
-          libraries={data.libraries}
-          onChanged={() => {
-            onLibraryChanged();
-            void load();
-          }}
-        />
-      )}
-
-      {/* Trakt-inspired weekly interactive calendar strip */}
-      <div className="week-strip-wrap" role="region" aria-label="按周滑动查看每日观影">
-        <button
-          type="button"
-          className="btn btn-icon btn-sm"
-          aria-label="上一周"
-          onClick={() => shiftWeek(-1)}
-        >
-          <ChevronLeft size={16} />
-        </button>
-
-        <div className="week-strip-days">
-          {weekDays.map((day) => {
-            const isSelected = selectedDate === day.ymd;
-            const dotCount = Math.min(2, day.count);
-            const extra = day.count > 2 ? day.count - 2 : 0;
-            return (
+      {/* Interactive yearly / 365-day heatmap calendar for date filtering */}
+      <section className="card section" aria-label="观影日历热力图">
+        <div className="section-header" style={{ marginBlockEnd: '0.55rem' }}>
+          <h2 className="section-title">
+            <Calendar size={18} /> {heatmapYear === 'all' ? '近 365 天观影热力图' : `${heatmapYear} 年观影热力图`}
+          </h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+            {selectedDate && (
               <button
-                key={day.ymd}
                 type="button"
-                className="week-day-btn"
-                data-today={day.isToday ? 'true' : undefined}
-                aria-pressed={isSelected}
+                className="btn btn-sm"
                 onClick={() => {
                   setPage(1);
-                  setSelectedDate((cur) => (cur === day.ymd ? '' : day.ymd));
+                  setSelectedDate('');
                 }}
-                title={`${day.ymd}：观看 ${day.count} 项${day.minutes > 0 ? ` · ${formatDuration(day.minutes)}` : ''}`}
               >
-                <span className="week-day-dow">{day.dow}</span>
-                <span className="week-day-num">{day.dayNum}</span>
-                <span className="week-day-month">{day.monthNum}</span>
-                <span className="week-dots" aria-hidden="true">
-                  {Array.from({ length: dotCount }).map((_, idx) => (
-                    <span key={idx} className="week-dot" />
-                  ))}
-                  {extra > 0 && <span>+{extra}</span>}
-                </span>
+                <X size={14} /> 清除日期筛选（{selectedDate}）
               </button>
-            );
-          })}
+            )}
+            <select
+              aria-label="选择热力图年份"
+              className="select"
+              style={{ inlineSize: 'auto', minInlineSize: '124px', minBlockSize: '36px', paddingBlock: '0.3rem' }}
+              value={heatmapYear}
+              onChange={(e) => setHeatmapYear(e.target.value)}
+            >
+              <option value="all">近 365 天</option>
+              {availableYears.map((y) => (
+                <option key={y} value={y}>
+                  {y} 年
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
 
-        <button
-          type="button"
-          className="btn btn-icon btn-sm"
-          aria-label="下一周"
-          onClick={() => shiftWeek(1)}
-        >
-          <ChevronRight size={16} />
-        </button>
-      </div>
+        <Heatmap
+          points={data?.calendarCounts || []}
+          year={heatmapYear}
+          selectedDate={selectedDate}
+          onSelectDate={(ymd) => {
+            setPage(1);
+            setSelectedDate((cur) => (cur === ymd ? '' : ymd));
+          }}
+        />
+      </section>
 
       <div className="filter-bar">
         <search className="search-wrap">
@@ -308,45 +241,6 @@ export function HistoryPage({ refreshSignal, onLibraryChanged }: HistoryPageProp
             </button>
           </form>
         </search>
-
-        {selectedDate && (
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => {
-              setPage(1);
-              setSelectedDate('');
-            }}
-          >
-            <X size={14} /> 清除日期筛选（{selectedDate}）
-          </button>
-        )}
-
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={() => {
-            setWeekAnchor(getMondayOfWeek(new Date()));
-            setSelectedDate('');
-            setPage(1);
-          }}
-        >
-          回到本周
-        </button>
-
-        {!selectedDate && (
-          <label className="checkbox-row" style={{ fontSize: '0.86rem' }}>
-            <input
-              type="checkbox"
-              checked={includeUndated}
-              onChange={(e) => {
-                setPage(1);
-                setIncludeUndated(e.target.checked);
-              }}
-            />
-            <span>显示无日期旧标记</span>
-          </label>
-        )}
       </div>
 
       {loading && !data ? (
@@ -411,7 +305,7 @@ export function HistoryPage({ refreshSignal, onLibraryChanged }: HistoryPageProp
 
                           <span className="still-badge">
                             {parsed ? `${parsed.badge} ` : ''}
-                            {ev.dateKnown === 1 ? formatTimeShort(ev.watchedAt) : '无日期'}
+                            {formatTimeShort(ev.watchedAt)}
                             {ev.source === 'emby_rewatch' ? ' · 二刷' : ''}
                           </span>
 

@@ -2,14 +2,12 @@ import { useCallback, useEffect, useState } from 'react';
 import { BarChart3, Calendar, Clock, Film, Server, Tv } from 'lucide-react';
 import { api, formatDuration, StatsResponse } from '../api';
 import { Heatmap } from '../components/Heatmap';
-import { LibraryFilterBar } from '../components/LibraryFilterBar';
 
 interface StatsPageProps {
   refreshSignal: number;
-  onLibraryChanged: () => void;
 }
 
-export function StatsPage({ refreshSignal, onLibraryChanged }: StatsPageProps) {
+export function StatsPage({ refreshSignal }: StatsPageProps) {
   const [year, setYear] = useState('all');
   const [data, setData] = useState<StatsResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -58,14 +56,6 @@ export function StatsPage({ refreshSignal, onLibraryChanged }: StatsPageProps) {
           ))}
         </select>
       </div>
-
-      <LibraryFilterBar
-        libraries={data.libraries}
-        onChanged={() => {
-          onLibraryChanged();
-          void load();
-        }}
-      />
 
       <section className="kpi-grid">
         <div className="kpi-card">

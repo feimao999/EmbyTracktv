@@ -15,11 +15,11 @@ interface LayoutProps {
   children: ReactNode;
 }
 
-const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Home }> = [
-  { id: 'home', label: '概览', icon: Home },
-  { id: 'history', label: '观影历史', icon: Clock },
-  { id: 'stats', label: '统计', icon: BarChart3 },
-  { id: 'settings', label: '设置', icon: Settings },
+const NAV_ITEMS: Array<{ id: NavTab; path: string; label: string; icon: typeof Home }> = [
+  { id: 'home', path: '/', label: '概览', icon: Home },
+  { id: 'history', path: '/history', label: '观影历史', icon: Clock },
+  { id: 'stats', path: '/stats', label: '统计', icon: BarChart3 },
+  { id: 'settings', path: '/settings', label: '设置', icon: Settings },
 ];
 
 export function Layout({
@@ -37,7 +37,7 @@ export function Layout({
       <header className="topbar">
         <div className="topbar-inner">
           <a
-            href="#home"
+            href="/"
             className="brand"
             onClick={(e) => {
               e.preventDefault();
@@ -65,16 +65,19 @@ export function Layout({
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               return (
-                <button
+                <a
                   key={item.id}
-                  type="button"
+                  href={item.path}
                   className="nav-btn"
                   aria-current={activeTab === item.id ? 'page' : undefined}
-                  onClick={() => onSelectTab(item.id)}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    onSelectTab(item.id);
+                  }}
                 >
                   <Icon size={16} />
                   <span>{item.label}</span>
-                </button>
+                </a>
               );
             })}
           </nav>
@@ -111,16 +114,19 @@ export function Layout({
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           return (
-            <button
+            <a
               key={item.id}
-              type="button"
+              href={item.path}
               className="mobile-tab"
               aria-current={activeTab === item.id ? 'page' : undefined}
-              onClick={() => onSelectTab(item.id)}
+              onClick={(e) => {
+                e.preventDefault();
+                onSelectTab(item.id);
+              }}
             >
               <Icon size={19} />
               <span>{item.label}</span>
-            </button>
+            </a>
           );
         })}
       </nav>

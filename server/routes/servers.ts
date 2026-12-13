@@ -1,9 +1,9 @@
 import { Router } from 'express';
 import { AppConfig } from '../config.js';
 import { AppDatabase, EmbyLibraryRow, EmbyServerRow } from '../db.js';
-import { encryptSecret } from '../crypto.js';
+import { decryptSecret, encryptSecret } from '../crypto.js';
 import { AuthedRequest, requireAuth } from '../auth.js';
-import { authenticateEmbyByName, listEmbyUsersByApiKey, normalizeBaseUrl } from '../emby.js';
+import { authenticateEmbyByName, getEmbyUserViews, listEmbyUsersByApiKey, normalizeBaseUrl } from '../emby.js';
 import {
   getSyncingServerIds,
   refreshServerLibraries,
@@ -96,7 +96,6 @@ export function createServersRouter(database: AppDatabase, config: AppConfig): R
         apiKey,
         embyUserId,
         embyUsername,
-        importHistory = true,
       } = req.body as {
         authMode?: 'user_token' | 'api_key';
         baseUrl?: string;
@@ -106,7 +105,6 @@ export function createServersRouter(database: AppDatabase, config: AppConfig): R
         apiKey?: string;
         embyUserId?: string;
         embyUsername?: string;
-        importHistory?: boolean;
       };
 
       if (!baseUrl) {
@@ -159,7 +157,7 @@ export function createServersRouter(database: AppDatabase, config: AppConfig): R
           finalUserId,
           finalUsername,
           tokenEnc,
-          importHistory ? 1 : 0,
+          0,
         );
 
       const serverId = Number(inserted.lastInsertRowid);
@@ -187,28 +185,124 @@ export function createServersRouter(database: AppDatabase, config: AppConfig): R
     }
   });
 
-  router.patch('/:id', (req: AuthedRequest, res) => {
-    const serverId = Number(req.params.id);
-    const server = database.db
-      .prepare('SELECT * FROM emby_servers WHERE id = ? AND user_id = ?')
-      .get(serverId, req.user!.id) as unknown as EmbyServerRow | undefined;
-    if (!server) {
-      res.status(404).json({ error: '服务器不存在' });
-      return;
+  router.patch('/:id', async (req: AuthedRequest, res) => {
+    try {
+      const serverId = Number(req.params.id);
+      const server = database.db
+        .prepare('SELECT * FROM emby_servers WHERE id = ? AND user_id = ?')
+        .get(serverId, req.user!.id) as unknown as EmbyServerRow | undefined;
+      if (!server) {
+        res.status(404).json({ error: '服务器不存在' });
+        return;
+      }
+
+      const {
+        name,
+        enabled,
+        baseUrl,
+        authMode,
+        username,
+        password,
+        apiKey,
+        embyUserId,
+        embyUsername,
+      } = req.body as {
+        name?: string;
+        enabled?: boolean;
+        baseUrl?: string;
+        authMode?: 'user_token' | 'api_key';
+        username?: string;
+        password?: string;
+        apiKey?: string;
+        embyUserId?: string;
+        embyUsername?: string;
+      };
+
+      const nextName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 60) : server.name;
+      const nextEnabled = typeof enabled === 'boolean' ? (enabled ? 1 : 0) : server.enabled;
+      const nextBaseUrl =
+        typeof baseUrl === 'string' && baseUrl.trim() ? normalizeBaseUrl(baseUrl) : server.base_url;
+      const nextAuthMode: 'user_token' | 'api_key' = authMode || server.auth_mode;
+
+      let nextTokenEnc = server.token_enc;
+      let nextEmbyUserId = server.emby_user_id;
+      let nextEmbyUsername = server.emby_username;
+      let connectionChanged = nextBaseUrl !== server.base_url;
+
+      const updatingCredentials =
+        (nextAuthMode === 'user_token' &&
+          ((typeof username === 'string' && username.trim().length > 0) ||
+            (typeof password === 'string' && password.length > 0))) ||
+        (nextAuthMode === 'api_key' &&
+          ((typeof apiKey === 'string' && apiKey.trim().length > 0) ||
+            (typeof embyUserId === 'string' && embyUserId.trim().length > 0 && embyUserId.trim() !== server.emby_user_id)));
+
+      if (updatingCredentials) {
+        connectionChanged = true;
+        if (nextAuthMode === 'api_key') {
+          const finalKey =
+            typeof apiKey === 'string' && apiKey.trim()
+              ? apiKey.trim()
+              : decryptSecret(server.token_enc, config.appSecret);
+          const targetUserId = (embyUserId || server.emby_user_id).trim();
+          if (!finalKey || !targetUserId) {
+            res.status(400).json({ error: 'EMBY API KEY 模式需要填写 API Key 并选择 Emby 用户' });
+            return;
+          }
+          // Verify key + user connectivity before saving
+          await getEmbyUserViews(nextBaseUrl, finalKey, targetUserId);
+          nextTokenEnc = encryptSecret(finalKey, config.appSecret);
+          nextEmbyUserId = targetUserId;
+          if (typeof embyUsername === 'string' && embyUsername.trim()) {
+            nextEmbyUsername = embyUsername.trim();
+          }
+        } else {
+          const targetUsername = (username || server.emby_username).trim();
+          if (!targetUsername) {
+            res.status(400).json({ error: '请填写 Emby 用户名' });
+            return;
+          }
+          const authResult = await authenticateEmbyByName(nextBaseUrl, targetUsername, password || '');
+          nextTokenEnc = encryptSecret(authResult.accessToken, config.appSecret);
+          nextEmbyUserId = authResult.userId;
+          nextEmbyUsername = authResult.username;
+        }
+      } else if (connectionChanged) {
+        // Validate new URL with existing token before saving
+        const existingToken = decryptSecret(server.token_enc, config.appSecret);
+        await getEmbyUserViews(nextBaseUrl, existingToken, server.emby_user_id);
+      }
+
+      database.db
+        .prepare(`
+          UPDATE emby_servers
+          SET name = ?, base_url = ?, auth_mode = ?, emby_user_id = ?, emby_username = ?, token_enc = ?, enabled = ?
+          WHERE id = ?
+        `)
+        .run(
+          nextName,
+          nextBaseUrl,
+          nextAuthMode,
+          nextEmbyUserId,
+          nextEmbyUsername,
+          nextTokenEnc,
+          nextEnabled,
+          serverId,
+        );
+
+      const updated = database.db
+        .prepare('SELECT * FROM emby_servers WHERE id = ?')
+        .get(serverId) as unknown as EmbyServerRow;
+
+      if (connectionChanged) {
+        await refreshServerLibraries(database, config, updated);
+      }
+
+      logger.info('servers', `用户 ${req.user!.username} 更新了 Emby 服务器配置: ${nextName} (#${serverId})`);
+      res.json({ server: formatServerWithLibraries(database, updated, new Set(getSyncingServerIds())) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '更新 Emby 服务器失败' });
     }
-
-    const { name, enabled } = req.body as { name?: string; enabled?: boolean };
-    const nextName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 60) : server.name;
-    const nextEnabled = typeof enabled === 'boolean' ? (enabled ? 1 : 0) : server.enabled;
-
-    database.db
-      .prepare('UPDATE emby_servers SET name = ?, enabled = ? WHERE id = ?')
-      .run(nextName, nextEnabled, serverId);
-
-    const updated = database.db
-      .prepare('SELECT * FROM emby_servers WHERE id = ?')
-      .get(serverId) as unknown as EmbyServerRow;
-    res.json({ server: formatServerWithLibraries(database, updated, new Set(getSyncingServerIds())) });
   });
 
   router.delete('/:id', (req: AuthedRequest, res) => {

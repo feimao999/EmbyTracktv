@@ -13,21 +13,53 @@ import { HistoryPage } from './pages/HistoryPage';
 import { StatsPage } from './pages/StatsPage';
 import { SettingsPage } from './pages/SettingsPage';
 
+const TAB_TO_PATH: Record<NavTab, string> = {
+  home: '/',
+  history: '/history',
+  stats: '/stats',
+  settings: '/settings',
+};
+
+function tabFromPathname(pathname: string): NavTab {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  if (clean === '/history') return 'history';
+  if (clean === '/stats') return 'stats';
+  if (clean === '/settings') return 'settings';
+  return 'home';
+}
+
 export function App() {
   const [booting, setBooting] = useState(true);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [adminSettings, setAdminSettings] = useState<AdminSettings | undefined>();
   const [providers, setProviders] = useState<AuthProvidersInfo | null>(null);
-  const [version, setVersion] = useState('1.2.0');
+  const [version, setVersion] = useState('1.3.0');
   const [repoUrl, setRepoUrl] = useState('https://github.com/feimao999/EmbyTracktv');
   const [authError, setAuthError] = useState<string | null>(null);
 
-  const [tab, setTab] = useState<NavTab>('home');
+  const [tab, setTab] = useState<NavTab>(() => tabFromPathname(window.location.pathname));
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [loadingDashboard, setLoadingDashboard] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [refreshSignal, setRefreshSignal] = useState(0);
   const pollTimerRef = useRef<number | null>(null);
+
+  const navigateTab = useCallback((next: NavTab) => {
+    setTab(next);
+    const targetPath = TAB_TO_PATH[next];
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({}, '', targetPath);
+    }
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setTab(tabFromPathname(window.location.pathname));
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const loadDashboard = useCallback(async () => {
     setLoadingDashboard(true);
@@ -149,7 +181,7 @@ export function App() {
             setUser(me.user);
             setAdminSettings(me.adminSettings);
           }
-          setTab('home');
+          navigateTab('home');
         }}
       />
     );
@@ -161,7 +193,7 @@ export function App() {
       version={version}
       repoUrl={repoUrl}
       activeTab={tab}
-      onSelectTab={setTab}
+      onSelectTab={navigateTab}
       syncing={syncing}
       onSyncAll={() => void handleSyncAll()}
     >
@@ -169,25 +201,19 @@ export function App() {
         <HomePage
           data={dashboard}
           loading={loadingDashboard}
-          onRefresh={() => setRefreshSignal((n) => n + 1)}
-          onGoSettings={() => setTab('settings')}
-          onGoHistory={() => setTab('history')}
+          onGoSettings={() => navigateTab('settings')}
+          onGoHistory={() => navigateTab('history')}
         />
       )}
 
       {tab === 'history' && (
         <HistoryPage
           refreshSignal={refreshSignal}
-          onLibraryChanged={() => setRefreshSignal((n) => n + 1)}
+          onDataChanged={() => setRefreshSignal((n) => n + 1)}
         />
       )}
 
-      {tab === 'stats' && (
-        <StatsPage
-          refreshSignal={refreshSignal}
-          onLibraryChanged={() => setRefreshSignal((n) => n + 1)}
-        />
-      )}
+      {tab === 'stats' && <StatsPage refreshSignal={refreshSignal} />}
 
       {tab === 'settings' && (
         <SettingsPage

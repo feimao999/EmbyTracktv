@@ -5,6 +5,7 @@ import {
   Eye,
   EyeOff,
   LogOut,
+  Pencil,
   Plus,
   RefreshCw,
   Server,
@@ -22,6 +23,7 @@ import {
   UserProfile,
 } from '../api';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { ModalDialog } from '../components/ModalDialog';
 
 interface SettingsPageProps {
   user: UserProfile;
@@ -67,6 +69,17 @@ function applyThemeChoice(choice: ThemeChoice): void {
   }
 }
 
+function splitUrlProtocol(url: string): { protocol: 'http://' | 'https://'; host: string } {
+  const trimmed = url.trim();
+  if (/^https:\/\//i.test(trimmed)) {
+    return { protocol: 'https://', host: trimmed.slice(8) };
+  }
+  if (/^http:\/\//i.test(trimmed)) {
+    return { protocol: 'http://', host: trimmed.slice(7) };
+  }
+  return { protocol: 'http://', host: trimmed };
+}
+
 function buildEmbyUrl(protocol: 'http://' | 'https://', rawHost: string): string {
   const trimmed = rawHost.trim();
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
@@ -99,12 +112,19 @@ export function SettingsPage({
   // Scoped inline feedback messages right next to their respective actions
   const [serversMsg, setServersMsg] = useState<InlineMsg>(null);
   const [addServerMsg, setAddServerMsg] = useState<InlineMsg>(null);
+  const [editServerMsg, setEditServerMsg] = useState<InlineMsg>(null);
   const [prefsMsg, setPrefsMsg] = useState<InlineMsg>(null);
   const [oidcMsg, setOidcMsg] = useState<InlineMsg>(null);
+  const [oidcModalMsg, setOidcModalMsg] = useState<InlineMsg>(null);
   const [policyMsg, setPolicyMsg] = useState<InlineMsg>(null);
   const [usersMsg, setUsersMsg] = useState<InlineMsg>(null);
 
-  // Add Emby form
+  // Secondary modals open state
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [editingServerId, setEditingServerId] = useState<number | null>(null);
+  const [oidcModalOpen, setOidcModalOpen] = useState(false);
+
+  // Add Emby modal form
   const [authMode, setAuthMode] = useState<'user_token' | 'api_key'>('user_token');
   const [protocol, setProtocol] = useState<'http://' | 'https://'>('http://');
   const [hostInput, setHostInput] = useState('');
@@ -116,12 +136,28 @@ export function SettingsPage({
   const [probedUsers, setProbedUsers] = useState<Array<{ id: string; name: string }>>([]);
   const [selectedEmbyUserId, setSelectedEmbyUserId] = useState('');
   const [probing, setProbing] = useState(false);
-  const [importHistory, setImportHistory] = useState(true);
   const [addingServer, setAddingServer] = useState(false);
 
-  // Delete server confirm
+  // Edit Emby modal form
+  const [editName, setEditName] = useState('');
+  const [editProtocol, setEditProtocol] = useState<'http://' | 'https://'>('http://');
+  const [editHost, setEditHost] = useState('');
+  const [editEnabled, setEditEnabled] = useState(true);
+  const [editAuthMode, setEditAuthMode] = useState<'user_token' | 'api_key'>('user_token');
+  const [editChangeCreds, setEditChangeCreds] = useState(false);
+  const [editUsername, setEditUsername] = useState('');
+  const [editPassword, setEditPassword] = useState('');
+  const [showEditPass, setShowEditPass] = useState(false);
+  const [editApiKey, setEditApiKey] = useState('');
+  const [editProbedUsers, setEditProbedUsers] = useState<Array<{ id: string; name: string }>>([]);
+  const [editSelectedEmbyUserId, setEditSelectedEmbyUserId] = useState('');
+  const [editProbing, setEditProbing] = useState(false);
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  // Confirm dialogs
   const [deleteTarget, setDeleteTarget] = useState<EmbyServerInfo | null>(null);
   const [keepHistoryOnDelete, setKeepHistoryOnDelete] = useState(true);
+  const [deleteUserTarget, setDeleteUserTarget] = useState<UserProfile | null>(null);
 
   // Personal preferences
   const [displayName, setDisplayName] = useState(user.displayName);
@@ -133,7 +169,7 @@ export function SettingsPage({
   const [savingOidc, setSavingOidc] = useState(false);
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [globalSyncInterval, setGlobalSyncInterval] = useState(
-    String(adminSettings?.syncIntervalMinutes ?? 60),
+    String(adminSettings?.syncIntervalMinutes ?? 10),
   );
 
   const [authkEnabled, setAuthkEnabled] = useState(adminSettings?.authentik.enabled ?? false);
@@ -151,7 +187,7 @@ export function SettingsPage({
 
   useEffect(() => {
     if (!adminSettings) return;
-    setGlobalSyncInterval(String(adminSettings.syncIntervalMinutes ?? 60));
+    setGlobalSyncInterval(String(adminSettings.syncIntervalMinutes ?? 10));
     setAuthkEnabled(adminSettings.authentik.enabled);
     setAuthkAllowReg(adminSettings.authentik.allowRegister);
     setAuthkName(adminSettings.authentik.name);
@@ -196,15 +232,72 @@ export function SettingsPage({
     void loadAdminUsers();
   }, [loadServers, loadAdminUsers]);
 
-  const handleHostChange = (val: string) => {
+  const editingServer = servers.find((s) => s.id === editingServerId) || null;
+
+  const openAddServerModal = () => {
+    setAddServerMsg(null);
+    setAuthMode('user_token');
+    setProtocol('http://');
+    setHostInput('');
+    setServerAlias('');
+    setEmbyUsername('');
+    setEmbyPassword('');
+    setShowEmbyPass(false);
+    setApiKey('');
+    setProbedUsers([]);
+    setSelectedEmbyUserId('');
+    setAddModalOpen(true);
+  };
+
+  const openEditServerModal = (srv: EmbyServerInfo) => {
+    const parsed = splitUrlProtocol(srv.baseUrl);
+    setEditServerMsg(null);
+    setEditName(srv.name);
+    setEditProtocol(parsed.protocol);
+    setEditHost(parsed.host);
+    setEditEnabled(srv.enabled);
+    setEditAuthMode(srv.authMode);
+    setEditChangeCreds(false);
+    setEditUsername(srv.embyUsername || '');
+    setEditPassword('');
+    setShowEditPass(false);
+    setEditApiKey('');
+    setEditProbedUsers([]);
+    setEditSelectedEmbyUserId(srv.embyUserId);
+    setEditingServerId(srv.id);
+  };
+
+  const openOidcModal = () => {
+    if (adminSettings) {
+      setAuthkEnabled(adminSettings.authentik.enabled);
+      setAuthkAllowReg(adminSettings.authentik.allowRegister);
+      setAuthkName(adminSettings.authentik.name);
+      setAuthkIssuer(adminSettings.authentik.issuer);
+      setAuthkClientId(adminSettings.authentik.clientId);
+      setAuthkSecret('');
+      setAuthkScopes(adminSettings.authentik.scopes);
+      setGoogleEnabled(adminSettings.google.enabled);
+      setGoogleAllowReg(adminSettings.google.allowRegister);
+      setGoogleClientId(adminSettings.google.clientId);
+      setGoogleSecret('');
+    }
+    setOidcModalMsg(null);
+    setOidcModalOpen(true);
+  };
+
+  const handleHostChange = (
+    val: string,
+    setProto: (p: 'http://' | 'https://') => void,
+    setHost: (h: string) => void,
+  ) => {
     if (val.toLowerCase().startsWith('https://')) {
-      setProtocol('https://');
-      setHostInput(val.slice(8));
+      setProto('https://');
+      setHost(val.slice(8));
     } else if (val.toLowerCase().startsWith('http://')) {
-      setProtocol('http://');
-      setHostInput(val.slice(7));
+      setProto('http://');
+      setHost(val.slice(7));
     } else {
-      setHostInput(val);
+      setHost(val);
     }
   };
 
@@ -228,6 +321,25 @@ export function SettingsPage({
     }
   };
 
+  const handleEditProbeApiKey = async () => {
+    setEditServerMsg(null);
+    setEditProbing(true);
+    try {
+      const fullUrl = buildEmbyUrl(editProtocol, editHost);
+      const res = await api.probeApiKey(fullUrl, editApiKey);
+      setEditProbedUsers(res.users);
+      if (res.users.length > 0) setEditSelectedEmbyUserId(res.users[0].id);
+      setEditServerMsg({
+        type: 'info',
+        text: `连接成功，发现 ${res.users.length} 个 Emby 用户，请选择要绑定的用户。`,
+      });
+    } catch (err) {
+      setEditServerMsg({ type: 'error', text: err instanceof Error ? err.message : '验证失败' });
+    } finally {
+      setEditProbing(false);
+    }
+  };
+
   const handleAddServer = async (e: FormEvent) => {
     e.preventDefault();
     setAddServerMsg(null);
@@ -244,7 +356,6 @@ export function SettingsPage({
               apiKey,
               embyUserId: selectedEmbyUserId,
               embyUsername: chosenUser?.name || '',
-              importHistory,
             }
           : {
               authMode: 'user_token',
@@ -252,19 +363,12 @@ export function SettingsPage({
               name: serverAlias || undefined,
               username: embyUsername,
               password: embyPassword,
-              importHistory,
             },
       );
-      setHostInput('');
-      setServerAlias('');
-      setEmbyUsername('');
-      setEmbyPassword('');
-      setApiKey('');
-      setProbedUsers([]);
-      setSelectedEmbyUserId('');
-      setAddServerMsg({
+      setAddModalOpen(false);
+      setServersMsg({
         type: 'info',
-        text: '添加成功，已在后台开始首次同步（页面可正常浏览）！',
+        text: '添加成功，已记录基线并将从现在起自动追踪你的观影记录！',
       });
       await loadServers();
       onSyncStarted();
@@ -275,13 +379,54 @@ export function SettingsPage({
     }
   };
 
-  const handleSyncServer = async (id: number, full = false) => {
+  const handleSaveEditServer = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingServer) return;
+    setEditServerMsg(null);
+    setSavingEdit(true);
+    try {
+      const fullUrl = buildEmbyUrl(editProtocol, editHost);
+      const payload: Parameters<typeof api.updateServer>[1] = {
+        name: editName.trim(),
+        baseUrl: fullUrl,
+        enabled: editEnabled,
+      };
+
+      if (editChangeCreds) {
+        payload.authMode = editAuthMode;
+        if (editAuthMode === 'user_token') {
+          payload.username = editUsername.trim();
+          payload.password = editPassword;
+        } else {
+          const chosenUser = editProbedUsers.find((u) => u.id === editSelectedEmbyUserId);
+          payload.apiKey = editApiKey.trim();
+          payload.embyUserId = editSelectedEmbyUserId;
+          if (chosenUser) payload.embyUsername = chosenUser.name;
+        }
+      }
+
+      await api.updateServer(editingServer.id, payload);
+      setEditChangeCreds(false);
+      setEditPassword('');
+      setEditApiKey('');
+      await loadServers();
+      onDataChanged();
+      setEditServerMsg({ type: 'info', text: '服务器配置已更新并生效。' });
+      setServersMsg({ type: 'info', text: `已更新「${editName.trim() || editingServer.name}」的配置。` });
+    } catch (err) {
+      setEditServerMsg({ type: 'error', text: err instanceof Error ? err.message : '保存失败' });
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleSyncServer = async (id: number) => {
     setServersMsg(null);
     try {
-      await api.syncServer(id, full);
+      await api.syncServer(id, false);
       setServersMsg({
         type: 'info',
-        text: full ? '已触发后台全量同步，完成后页面将自动刷新。' : '已触发后台增量同步，完成后页面将自动刷新。',
+        text: '已触发后台增量同步，完成后页面将自动刷新。',
       });
       onSyncStarted();
     } catch (err) {
@@ -302,6 +447,7 @@ export function SettingsPage({
   const handleDeleteServer = async () => {
     if (!deleteTarget) return;
     await api.deleteServer(deleteTarget.id, keepHistoryOnDelete);
+    if (editingServerId === deleteTarget.id) setEditingServerId(null);
     setDeleteTarget(null);
     setServersMsg({ type: 'info', text: '服务器已移除。' });
     await loadServers();
@@ -326,6 +472,7 @@ export function SettingsPage({
   const handleSaveOidc = async (e: FormEvent) => {
     e.preventDefault();
     setSavingOidc(true);
+    setOidcModalMsg(null);
     setOidcMsg(null);
     try {
       const updated = await api.updateAdminSettings({
@@ -348,9 +495,10 @@ export function SettingsPage({
       setAuthkSecret('');
       setGoogleSecret('');
       onAdminUpdated(updated);
+      setOidcModalOpen(false);
       setOidcMsg({ type: 'info', text: 'Authentik / Google 登录配置已保存并立即生效！' });
     } catch (err) {
-      setOidcMsg({ type: 'error', text: err instanceof Error ? err.message : '保存失败' });
+      setOidcModalMsg({ type: 'error', text: err instanceof Error ? err.message : '保存失败' });
     } finally {
       setSavingOidc(false);
     }
@@ -376,17 +524,6 @@ export function SettingsPage({
     }
   };
 
-  const handleToggleLocalAuth = async (enabled: boolean) => {
-    setPolicyMsg(null);
-    try {
-      const updated = await api.updateAdminSettings({ localAuthEnabled: enabled });
-      onAdminUpdated(updated);
-      setPolicyMsg({ type: 'info', text: enabled ? '已开启本地管理员登录。' : '已关闭本地管理员登录。' });
-    } catch (err) {
-      setPolicyMsg({ type: 'error', text: err instanceof Error ? err.message : '切换失败' });
-    }
-  };
-
   const handleToggleUserAdmin = async (u: UserProfile) => {
     setUsersMsg(null);
     try {
@@ -401,314 +538,115 @@ export function SettingsPage({
     }
   };
 
+  const handleConfirmDeleteUser = async () => {
+    if (!deleteUserTarget) return;
+    setUsersMsg(null);
+    try {
+      const res = await api.deleteAdminUser(deleteUserTarget.id);
+      const deletedName = deleteUserTarget.displayName;
+      setDeleteUserTarget(null);
+      await loadAdminUsers();
+      setUsersMsg({
+        type: 'info',
+        text: `已删除用户「${deletedName}」，同时清除了 ${res.deletedServers} 台服务器与 ${res.deletedWatchEvents} 条观影记录。`,
+      });
+    } catch (err) {
+      setDeleteUserTarget(null);
+      setUsersMsg({ type: 'error', text: err instanceof Error ? err.message : '删除用户失败' });
+    }
+  };
+
   return (
-    <div className="form-stack" style={{ gap: '1.4rem' }}>
+    <div className="form-stack" style={{ gap: '1.35rem' }}>
       <div className="section-header" style={{ marginBlockEnd: 0 }}>
-        <h1 style={{ margin: 0, fontSize: '1.25rem' }}>设置与 Emby 服务器管理</h1>
+        <h1 style={{ margin: 0, fontSize: '1.25rem' }}>设置</h1>
         <button type="button" className="btn btn-sm" onClick={onLogout}>
           <LogOut size={15} /> 退出登录
         </button>
       </div>
 
-      {/* Connected Emby servers */}
-      <section className="form-stack">
+      {/* Connected Emby servers (compact cards + Add/Edit secondary modals) */}
+      <section className="card form-stack">
         <div className="section-header" style={{ marginBlockEnd: 0 }}>
           <h2 className="section-title">
-            <Server size={18} /> 已绑定的 Emby 服务器（支持多台汇聚）
+            <Server size={18} /> 已绑定的 Emby 服务器
           </h2>
-          <InlineFeedback msg={serversMsg} />
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap' }}>
+            <InlineFeedback msg={serversMsg} />
+            <button type="button" className="btn btn-primary btn-sm" onClick={openAddServerModal}>
+              <Plus size={15} />
+              <span>添加 Emby 服务器</span>
+            </button>
+          </div>
         </div>
 
         {loadingServers ? (
-          <div className="card muted">加载服务器列表...</div>
+          <div className="muted">加载服务器列表...</div>
         ) : servers.length === 0 ? (
-          <div className="card muted">尚未添加任何 Emby 服务器，请在下方添加你的第一台 Emby。</div>
+          <div className="empty-state" style={{ paddingBlock: '1.5rem' }}>
+            <span>尚未添加任何 Emby 服务器</span>
+            <button type="button" className="btn btn-primary btn-sm" onClick={openAddServerModal}>
+              <Plus size={15} /> 添加第一台 Emby 服务器
+            </button>
+          </div>
         ) : (
-          servers.map((srv) => (
-            <article key={srv.id} className="server-card">
-              <div className="server-card-head">
-                <div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                    <strong>{srv.name}</strong>
-                    <span className="tag">{srv.authMode === 'api_key' ? 'EMBY API KEY' : '账号密码'}</span>
-                    {srv.embyUsername && <span className="tag tag-accent">Emby 用户：{srv.embyUsername}</span>}
-                  </div>
-                  <div className="muted" style={{ fontSize: '0.82rem', marginBlockStart: '0.25rem' }}>
-                    {srv.baseUrl} · 上次同步：{formatDateTime(srv.lastSyncAt)}
-                    {srv.lastSyncStatus === 'error' && (
-                      <span style={{ color: 'var(--danger)' }}> · 失败：{srv.lastSyncError}</span>
-                    )}
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => void handleSyncServer(srv.id, false)}
-                  >
-                    <RefreshCw size={14} />
-                    <span>增量同步</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={async () => {
-                      setServersMsg(null);
-                      try {
-                        await api.refreshLibraries(srv.id);
-                        await loadServers();
-                        onDataChanged();
-                        setServersMsg({ type: 'info', text: `已刷新「${srv.name}」的媒体库列表。` });
-                      } catch (err) {
-                        setServersMsg({
-                          type: 'error',
-                          text: err instanceof Error ? err.message : '刷新媒体库失败',
-                        });
-                      }
-                    }}
-                  >
-                    刷新媒体库
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-danger"
-                    onClick={() => {
-                      setKeepHistoryOnDelete(true);
-                      setDeleteTarget(srv);
-                    }}
-                  >
-                    <Trash2 size={14} /> 移除
-                  </button>
-                </div>
-              </div>
-
-              {srv.libraries.length > 0 && (
-                <div className="lib-table">
-                  <div className="muted" style={{ fontSize: '0.8rem' }}>
-                    媒体库控制：「后台同步」决定是否拉取该库；「在仪表盘显示」可随时隐藏或恢复（不删历史数据）。
-                  </div>
-                  {srv.libraries.map((lib) => (
-                    <div key={lib.id} className="lib-row">
-                      <div>
-                        <strong style={{ fontSize: '0.9rem' }}>{lib.name}</strong>
-                        <span className="muted" style={{ marginInlineStart: '0.45rem', fontSize: '0.78rem' }}>
-                          ({lib.collectionType})
-                        </span>
+          <div className="lib-table">
+            {servers.map((srv) => {
+              const visibleCount = srv.libraries.filter((l) => l.syncEnabled && l.isVisible).length;
+              return (
+                <article key={srv.id} className="server-card">
+                  <div className="server-card-head">
+                    <div style={{ minInlineSize: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                        <strong>{srv.name}</strong>
+                        <span className="tag">{srv.authMode === 'api_key' ? 'EMBY API KEY' : '账号密码'}</span>
+                        {srv.embyUsername && <span className="tag tag-accent">{srv.embyUsername}</span>}
+                        {!srv.enabled && <span className="tag tag-danger">已暂停</span>}
                       </div>
-                      <div className="lib-toggles">
-                        <label className="checkbox-row" style={{ fontSize: '0.84rem' }}>
-                          <input
-                            type="checkbox"
-                            checked={lib.syncEnabled}
-                            onChange={(e) =>
-                              void handleToggleLibrary(srv.id, lib, { syncEnabled: e.target.checked })
-                            }
-                          />
-                          <span>后台同步</span>
-                        </label>
-                        <label className="checkbox-row" style={{ fontSize: '0.84rem' }}>
-                          <input
-                            type="checkbox"
-                            checked={lib.isVisible}
-                            disabled={!lib.syncEnabled}
-                            onChange={(e) =>
-                              void handleToggleLibrary(srv.id, lib, { isVisible: e.target.checked })
-                            }
-                          />
-                          <span>在仪表盘显示</span>
-                        </label>
+                      <div className="muted" style={{ fontSize: '0.82rem', marginBlockStart: '0.25rem' }}>
+                        {srv.baseUrl} · 显示 {visibleCount}/{srv.libraries.length} 个媒体库 · 上次同步：
+                        {formatDateTime(srv.lastSyncAt)}
+                        {srv.lastSyncStatus === 'error' && (
+                          <span style={{ color: 'var(--danger)' }}> · 失败：{srv.lastSyncError}</span>
+                        )}
                       </div>
                     </div>
-                  ))}
-                </div>
-              )}
-            </article>
-          ))
+
+                    <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void handleSyncServer(srv.id)}
+                      >
+                        <RefreshCw size={14} />
+                        <span>同步</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => openEditServerModal(srv)}
+                      >
+                        <Pencil size={14} />
+                        <span>编辑</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        onClick={() => {
+                          setKeepHistoryOnDelete(true);
+                          setDeleteTarget(srv);
+                        }}
+                      >
+                        <Trash2 size={14} />
+                        <span>移除</span>
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
         )}
-      </section>
-
-      {/* Add Emby server form */}
-      <section className="card">
-        <h2 className="section-title" style={{ marginBlockEnd: '0.9rem' }}>
-          <Plus size={18} /> 添加 Emby 服务器
-        </h2>
-        <form onSubmit={handleAddServer} className="form-stack">
-          <fieldset style={{ border: 'none', padding: 0, margin: 0 }}>
-            <legend style={{ fontWeight: 600, fontSize: '0.88rem', marginBlockEnd: '0.45rem' }}>
-              认证方式
-            </legend>
-            <div style={{ display: 'flex', gap: '1.25rem', flexWrap: 'wrap' }}>
-              <label className="checkbox-row">
-                <input
-                  type="radio"
-                  name="embyAuthMode"
-                  checked={authMode === 'user_token'}
-                  onChange={() => setAuthMode('user_token')}
-                />
-                <span>账号密码</span>
-              </label>
-              <label className="checkbox-row">
-                <input
-                  type="radio"
-                  name="embyAuthMode"
-                  checked={authMode === 'api_key'}
-                  onChange={() => setAuthMode('api_key')}
-                />
-                <span>EMBY API KEY</span>
-              </label>
-            </div>
-          </fieldset>
-
-          <div className="stats-two-col">
-            <div className="field">
-              <label htmlFor="emby-url">Emby 服务器地址 *</label>
-              <div className="protocol-input-row">
-                <select
-                  aria-label="协议类型"
-                  className="select protocol-select"
-                  value={protocol}
-                  onChange={(e) => setProtocol(e.target.value as 'http://' | 'https://')}
-                >
-                  <option value="http://">http://</option>
-                  <option value="https://">https://</option>
-                </select>
-                <input
-                  id="emby-url"
-                  type="text"
-                  className="input"
-                  required
-                  autoCorrect="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  value={hostInput}
-                  onChange={(e) => handleHostChange(e.target.value)}
-                  placeholder="192.168.1.10:8096 或 emby.example.com"
-                />
-              </div>
-            </div>
-
-            <div className="field">
-              <label htmlFor="emby-alias">服务器备注名（可选）</label>
-              <input
-                id="emby-alias"
-                type="text"
-                className="input"
-                value={serverAlias}
-                onChange={(e) => setServerAlias(e.target.value)}
-                placeholder="例如 家里 NAS / 二号服"
-              />
-            </div>
-          </div>
-
-          {authMode === 'user_token' ? (
-            <div className="stats-two-col">
-              <div className="field">
-                <label htmlFor="emby-user">Emby 用户名 *</label>
-                <input
-                  id="emby-user"
-                  type="text"
-                  className="input"
-                  required
-                  autoCorrect="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  value={embyUsername}
-                  onChange={(e) => setEmbyUsername(e.target.value)}
-                  placeholder="你的 Emby 登录名"
-                />
-              </div>
-
-              <div className="field">
-                <label htmlFor="emby-pass">Emby 密码（若账号无密码可留空）</label>
-                <div className="input-row">
-                  <input
-                    id="emby-pass"
-                    type={showEmbyPass ? 'text' : 'password'}
-                    className="input"
-                    value={embyPassword}
-                    onChange={(e) => setEmbyPassword(e.target.value)}
-                    placeholder="仅用于向 Emby 换取 Token，不保存明文密码"
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-icon"
-                    aria-pressed={showEmbyPass}
-                    aria-label={showEmbyPass ? '隐藏密码' : '显示密码'}
-                    onClick={() => setShowEmbyPass((v) => !v)}
-                  >
-                    {showEmbyPass ? <EyeOff size={16} /> : <Eye size={16} />}
-                  </button>
-                </div>
-              </div>
-            </div>
-          ) : (
-            <div className="form-stack">
-              <div className="field">
-                <label htmlFor="emby-apikey">EMBY API KEY *</label>
-                <div className="input-row">
-                  <input
-                    id="emby-apikey"
-                    type="password"
-                    className="input"
-                    required
-                    value={apiKey}
-                    onChange={(e) => setApiKey(e.target.value)}
-                    placeholder="Emby 后台 → 高级 → API 密钥"
-                  />
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={probing || !hostInput || !apiKey}
-                    onClick={() => void handleProbeApiKey()}
-                  >
-                    {probing ? '读取中...' : '读取用户列表'}
-                  </button>
-                </div>
-              </div>
-
-              {probedUsers.length > 0 && (
-                <div className="field">
-                  <label htmlFor="emby-target-user">选择要同步的单个 Emby 用户 *</label>
-                  <select
-                    id="emby-target-user"
-                    className="select"
-                    required
-                    value={selectedEmbyUserId}
-                    onChange={(e) => setSelectedEmbyUserId(e.target.value)}
-                  >
-                    {probedUsers.map((u) => (
-                      <option key={u.id} value={u.id}>
-                        {u.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-            </div>
-          )}
-
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={importHistory}
-              onChange={(e) => setImportHistory(e.target.checked)}
-            />
-            <span>首次同步时导入 Emby 里已有的观影历史（按原播放日期还原；无日期的手动标记不会污染热力图）</span>
-          </label>
-
-          <div className="action-row">
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={addingServer || (authMode === 'api_key' && !selectedEmbyUserId)}
-            >
-              <CheckCircle2 size={16} />
-              <span>{addingServer ? '正在连接并获取媒体库...' : '验证并添加 Emby 服务器'}</span>
-            </button>
-            <InlineFeedback msg={addServerMsg} />
-          </div>
-        </form>
       </section>
 
       {/* Personal preferences */}
@@ -768,15 +706,15 @@ export function SettingsPage({
       {/* Admin Settings */}
       {user.isAdmin && adminSettings && (
         <>
-          {/* Global Sync Interval & Local Auth Policy */}
+          {/* Global Sync Interval */}
           <section className="card">
             <h2 className="section-title" style={{ marginBlockEnd: '0.75rem' }}>
-              <Shield size={18} /> 管理员设置 · 全站轮询与本地登录开关
+              <Shield size={18} /> 管理员设置 · 全站定时轮询
             </h2>
 
             <form onSubmit={handleSaveGlobalSync} className="form-stack">
               <div className="field" style={{ maxInlineSize: '360px' }}>
-                <label htmlFor="admin-sync-interval">全站定时轮询间隔（分钟，1 ~ 1440，默认 60 分钟）</label>
+                <label htmlFor="admin-sync-interval">全站定时轮询间隔（分钟，1 ~ 1440，默认 10 分钟）</label>
                 <input
                   id="admin-sync-interval"
                   type="text"
@@ -788,17 +726,6 @@ export function SettingsPage({
                 />
               </div>
 
-              <label className="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={adminSettings.localAuthEnabled}
-                  onChange={(e) => void handleToggleLocalAuth(e.target.checked)}
-                />
-                <span>
-                  允许本地管理员账号密码登录（把你的 Authentik/Google 账号在下方设为管理员后，即可安全关闭此项）
-                </span>
-              </label>
-
               <div className="action-row">
                 <button type="submit" className="btn btn-primary" disabled={savingPolicy}>
                   {savingPolicy ? '保存中...' : '保存轮询间隔'}
@@ -808,178 +735,48 @@ export function SettingsPage({
             </form>
           </section>
 
-          {/* Admin OIDC Configuration */}
-          <section className="card">
-            <h2 className="section-title" style={{ marginBlockEnd: '0.6rem' }}>
-              <Shield size={18} /> 管理员设置 · OIDC 登录与注册控制
-            </h2>
-            <p className="muted" style={{ margin: '0 0 1rem' }}>
-              仅管理员可见。保存后立即生效，无需重启容器。普通用户只能通过此处启用的 Authentik 或 Google 登录。
-            </p>
-
-            <form onSubmit={handleSaveOidc} className="form-stack" style={{ gap: '1.25rem' }}>
-              <div className="server-card">
-                <div className="server-card-head">
-                  <strong>Authentik（通用 OIDC）</strong>
-                  <div className="lib-toggles">
-                    <label className="checkbox-row" style={{ fontSize: '0.86rem' }}>
-                      <input
-                        type="checkbox"
-                        checked={authkEnabled}
-                        onChange={(e) => setAuthkEnabled(e.target.checked)}
-                      />
-                      <span>启用登录</span>
-                    </label>
-                    <label className="checkbox-row" style={{ fontSize: '0.86rem' }}>
-                      <input
-                        type="checkbox"
-                        checked={authkAllowReg}
-                        onChange={(e) => setAuthkAllowReg(e.target.checked)}
-                      />
-                      <span>允许新用户自动注册</span>
-                    </label>
-                  </div>
-                </div>
-
-                <div className="field">
-                  <span className="muted" style={{ fontSize: '0.8rem' }}>
-                    Authentik 后台 Redirect URI 请填：
-                  </span>
-                  <div className="code-copy-box">{adminSettings.authentik.callbackUrl}</div>
-                </div>
-
-                <div className="stats-two-col">
-                  <div className="field">
-                    <label htmlFor="authk-name">按钮名称</label>
-                    <input
-                      id="authk-name"
-                      type="text"
-                      className="input"
-                      value={authkName}
-                      onChange={(e) => setAuthkName(e.target.value)}
-                      placeholder="Authentik"
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="authk-issuer">Issuer URL</label>
-                    <input
-                      id="authk-issuer"
-                      type="url"
-                      className="input"
-                      value={authkIssuer}
-                      onChange={(e) => setAuthkIssuer(e.target.value)}
-                      placeholder="https://auth.example.com/application/o/embytracktv"
-                    />
-                  </div>
-                </div>
-
-                <div className="stats-two-col">
-                  <div className="field">
-                    <label htmlFor="authk-cid">Client ID</label>
-                    <input
-                      id="authk-cid"
-                      type="text"
-                      className="input"
-                      value={authkClientId}
-                      onChange={(e) => setAuthkClientId(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="authk-csec">Client Secret</label>
-                    <input
-                      id="authk-csec"
-                      type="password"
-                      className="input"
-                      value={authkSecret}
-                      onChange={(e) => setAuthkSecret(e.target.value)}
-                      placeholder={
-                        adminSettings.authentik.hasClientSecret
-                          ? '已加密保存（留空则保持不变）'
-                          : '填写 Client Secret'
-                      }
-                    />
-                  </div>
-                </div>
-
-                <div className="field">
-                  <label htmlFor="authk-scopes">Scopes</label>
-                  <input
-                    id="authk-scopes"
-                    type="text"
-                    className="input"
-                    value={authkScopes}
-                    onChange={(e) => setAuthkScopes(e.target.value)}
-                  />
-                </div>
-              </div>
-
-              <div className="server-card">
-                <div className="server-card-head">
-                  <strong>Google 登录</strong>
-                  <div className="lib-toggles">
-                    <label className="checkbox-row" style={{ fontSize: '0.86rem' }}>
-                      <input
-                        type="checkbox"
-                        checked={googleEnabled}
-                        onChange={(e) => setGoogleEnabled(e.target.checked)}
-                      />
-                      <span>启用登录</span>
-                    </label>
-                    <label className="checkbox-row" style={{ fontSize: '0.86rem' }}>
-                      <input
-                        type="checkbox"
-                        checked={googleAllowReg}
-                        onChange={(e) => setGoogleAllowReg(e.target.checked)}
-                      />
-                      <span>允许新用户注册（公网建议关闭防陌生人注册）</span>
-                    </label>
-                  </div>
-                </div>
-
-                <div className="field">
-                  <span className="muted" style={{ fontSize: '0.8rem' }}>
-                    Google Cloud Console 回调地址（Authorized redirect URI）请填：
-                  </span>
-                  <div className="code-copy-box">{adminSettings.google.callbackUrl}</div>
-                </div>
-
-                <div className="stats-two-col">
-                  <div className="field">
-                    <label htmlFor="google-cid">Client ID</label>
-                    <input
-                      id="google-cid"
-                      type="text"
-                      className="input"
-                      value={googleClientId}
-                      onChange={(e) => setGoogleClientId(e.target.value)}
-                      placeholder="xxx.apps.googleusercontent.com"
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="google-csec">Client Secret</label>
-                    <input
-                      id="google-csec"
-                      type="password"
-                      className="input"
-                      value={googleSecret}
-                      onChange={(e) => setGoogleSecret(e.target.value)}
-                      placeholder={
-                        adminSettings.google.hasClientSecret
-                          ? '已加密保存（留空则保持不变）'
-                          : '填写 Client Secret'
-                      }
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="action-row">
-                <button type="submit" className="btn btn-primary" disabled={savingOidc}>
-                  {savingOidc ? '保存中...' : '保存 Authentik / Google 登录配置'}
-                </button>
+          {/* Admin OIDC Configuration (compact summary + secondary modal) */}
+          <section className="card form-stack">
+            <div className="section-header" style={{ marginBlockEnd: 0 }}>
+              <h2 className="section-title">
+                <Shield size={18} /> 管理员设置 · OIDC 登录与注册控制
+              </h2>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap' }}>
                 <InlineFeedback msg={oidcMsg} />
+                <button type="button" className="btn btn-primary btn-sm" onClick={openOidcModal}>
+                  <Pencil size={14} />
+                  <span>修改配置</span>
+                </button>
               </div>
-            </form>
+            </div>
+
+            <div className="stats-two-col">
+              <div className="server-card">
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                  <strong>{adminSettings.authentik.name || 'Authentik'}（OIDC）</strong>
+                  <span className={`tag ${adminSettings.authentik.enabled ? 'tag-accent' : ''}`}>
+                    {adminSettings.authentik.enabled ? '已启用' : '未启用'}
+                  </span>
+                </div>
+                <div className="muted" style={{ fontSize: '0.82rem' }}>
+                  新用户自动注册：{adminSettings.authentik.allowRegister ? '允许' : '已禁止'}
+                  {adminSettings.authentik.issuer ? ` · ${adminSettings.authentik.issuer}` : ' · 尚未配置 Issuer'}
+                </div>
+              </div>
+
+              <div className="server-card">
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                  <strong>Google 登录</strong>
+                  <span className={`tag ${adminSettings.google.enabled ? 'tag-accent' : ''}`}>
+                    {adminSettings.google.enabled ? '已启用' : '未启用'}
+                  </span>
+                </div>
+                <div className="muted" style={{ fontSize: '0.82rem' }}>
+                  新用户自动注册：{adminSettings.google.allowRegister ? '允许' : '已禁止'}
+                  {adminSettings.google.clientId ? ' · 已填写 Client ID' : ' · 尚未配置 Client ID'}
+                </div>
+              </div>
+            </div>
           </section>
 
           {/* Admin User Roles Management */}
@@ -991,45 +788,58 @@ export function SettingsPage({
               <InlineFeedback msg={usersMsg} />
             </div>
             <p className="muted" style={{ margin: '0 0 0.85rem' }}>
-              通过 Authentik 或 Google 新注册的账号默认为普通账户，你可以在此处手动将其提升为管理员；本地管理员权限不可撤销。
+              通过 Authentik 或 Google 新注册的账号默认为普通账户，可在此处授权或删除用户（删除用户会同步清除其全部 Emby 配置与观影记录）。本地管理员登录开关请在 docker-compose.yml 中通过 <code>ALLOW_LOCAL_AUTH</code> 控制。
             </p>
             <div className="lib-table">
-              {adminUsers.map((u) => (
-                <div key={u.id} className="lib-row">
-                  <div>
-                    <strong style={{ fontSize: '0.92rem' }}>{u.displayName}</strong>
-                    <span className="muted" style={{ marginInlineStart: '0.45rem', fontSize: '0.8rem' }}>
-                      @{u.username}
-                      {u.email ? ` · ${u.email}` : ''}
-                    </span>
-                    <span className="tag" style={{ marginInlineStart: '0.45rem' }}>
-                      {u.authProvider === 'local'
-                        ? '本地管理员'
-                        : u.authProvider === 'authentik'
-                          ? 'Authentik'
-                          : 'Google'}
-                    </span>
-                    {u.isAdmin && (
-                      <span className="tag tag-accent" style={{ marginInlineStart: '0.35rem' }}>
-                        管理员
+              {adminUsers.map((u) => {
+                const isSelf = u.id === user.id;
+                const isLocal = u.authProvider === 'local';
+                return (
+                  <div key={u.id} className="lib-row">
+                    <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '0.35rem' }}>
+                      <strong style={{ fontSize: '0.92rem' }}>{u.displayName}</strong>
+                      <span className="muted" style={{ fontSize: '0.8rem' }}>
+                        @{u.username}
+                        {u.email ? ` · ${u.email}` : ''}
                       </span>
-                    )}
+                      <span className="tag">
+                        {isLocal ? '本地管理员' : u.authProvider === 'authentik' ? 'Authentik' : 'Google'}
+                      </span>
+                      {u.isAdmin && <span className="tag tag-accent">管理员</span>}
+                      {isLocal && !adminSettings.localAuthEnabled && (
+                        <span className="tag tag-danger">已禁用</span>
+                      )}
+                      {isSelf && <span className="tag">当前账号</span>}
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                      {isLocal ? (
+                        <span className="muted" style={{ fontSize: '0.8rem' }}>
+                          {adminSettings.localAuthEnabled ? '初始管理员（不可撤销）' : '登录已禁用（不可撤销）'}
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${u.isAdmin ? '' : 'btn-primary'}`}
+                          onClick={() => void handleToggleUserAdmin(u)}
+                        >
+                          {u.isAdmin ? '取消管理员' : '设为管理员'}
+                        </button>
+                      )}
+
+                      {!isSelf && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger"
+                          onClick={() => setDeleteUserTarget(u)}
+                        >
+                          <Trash2 size={14} /> 删除
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  {u.authProvider === 'local' ? (
-                    <span className="muted" style={{ fontSize: '0.8rem' }}>
-                      初始管理员（不可撤销）
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      className={`btn btn-sm ${u.isAdmin ? '' : 'btn-primary'}`}
-                      onClick={() => void handleToggleUserAdmin(u)}
-                    >
-                      {u.isAdmin ? '取消管理员' : '设为管理员'}
-                    </button>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           </section>
         </>
@@ -1048,6 +858,634 @@ export function SettingsPage({
         </a>
       </footer>
 
+      {/* Modal: Add Emby Server */}
+      <ModalDialog
+        open={addModalOpen}
+        title="添加 Emby 服务器"
+        subtitle="绑定后将记录当前基线，从现在起自动追踪后续新观看与二刷记录"
+        onClose={() => setAddModalOpen(false)}
+      >
+        <form onSubmit={handleAddServer} className="form-stack">
+          <fieldset style={{ border: 'none', padding: 0, margin: 0 }}>
+            <legend style={{ fontWeight: 600, fontSize: '0.88rem', marginBlockEnd: '0.45rem' }}>
+              认证方式
+            </legend>
+            <div style={{ display: 'flex', gap: '1.25rem', flexWrap: 'wrap' }}>
+              <label className="checkbox-row">
+                <input
+                  type="radio"
+                  name="addEmbyAuthMode"
+                  checked={authMode === 'user_token'}
+                  onChange={() => setAuthMode('user_token')}
+                />
+                <span>账号密码</span>
+              </label>
+              <label className="checkbox-row">
+                <input
+                  type="radio"
+                  name="addEmbyAuthMode"
+                  checked={authMode === 'api_key'}
+                  onChange={() => setAuthMode('api_key')}
+                />
+                <span>EMBY API KEY</span>
+              </label>
+            </div>
+          </fieldset>
+
+          <div className="stats-two-col">
+            <div className="field">
+              <label htmlFor="emby-url">Emby 服务器地址 *</label>
+              <div className="protocol-input-row">
+                <select
+                  aria-label="协议类型"
+                  className="select protocol-select"
+                  value={protocol}
+                  onChange={(e) => setProtocol(e.target.value as 'http://' | 'https://')}
+                >
+                  <option value="http://">http://</option>
+                  <option value="https://">https://</option>
+                </select>
+                <input
+                  id="emby-url"
+                  type="text"
+                  className="input"
+                  required
+                  autoFocus
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={hostInput}
+                  onChange={(e) => handleHostChange(e.target.value, setProtocol, setHostInput)}
+                  placeholder="192.168.1.10:8096 或 emby.example.com"
+                />
+              </div>
+            </div>
+
+            <div className="field">
+              <label htmlFor="emby-alias">服务器备注名（可选）</label>
+              <input
+                id="emby-alias"
+                type="text"
+                className="input"
+                value={serverAlias}
+                onChange={(e) => setServerAlias(e.target.value)}
+                placeholder="例如 家里 NAS / 二号服"
+              />
+            </div>
+          </div>
+
+          {authMode === 'user_token' ? (
+            <div className="stats-two-col">
+              <div className="field">
+                <label htmlFor="emby-user">Emby 用户名 *</label>
+                <input
+                  id="emby-user"
+                  type="text"
+                  className="input"
+                  required
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={embyUsername}
+                  onChange={(e) => setEmbyUsername(e.target.value)}
+                  placeholder="你的 Emby 登录名"
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="emby-pass">Emby 密码（若账号无密码可留空）</label>
+                <div className="input-row">
+                  <input
+                    id="emby-pass"
+                    type={showEmbyPass ? 'text' : 'password'}
+                    className="input"
+                    value={embyPassword}
+                    onChange={(e) => setEmbyPassword(e.target.value)}
+                    placeholder="仅用于换取 Token，不保存明文密码"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-icon"
+                    aria-pressed={showEmbyPass}
+                    aria-label={showEmbyPass ? '隐藏密码' : '显示密码'}
+                    onClick={() => setShowEmbyPass((v) => !v)}
+                  >
+                    {showEmbyPass ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="form-stack">
+              <div className="field">
+                <label htmlFor="emby-apikey">EMBY API KEY *</label>
+                <div className="input-row">
+                  <input
+                    id="emby-apikey"
+                    type="password"
+                    className="input"
+                    required
+                    value={apiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
+                    placeholder="Emby 后台 → 高级 → API 密钥"
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={probing || !hostInput || !apiKey}
+                    onClick={() => void handleProbeApiKey()}
+                  >
+                    {probing ? '读取中...' : '读取用户列表'}
+                  </button>
+                </div>
+              </div>
+
+              {probedUsers.length > 0 && (
+                <div className="field">
+                  <label htmlFor="emby-target-user">选择要同步的单个 Emby 用户 *</label>
+                  <select
+                    id="emby-target-user"
+                    className="select"
+                    required
+                    value={selectedEmbyUserId}
+                    onChange={(e) => setSelectedEmbyUserId(e.target.value)}
+                  >
+                    {probedUsers.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="action-row" style={{ justifyContent: 'space-between' }}>
+            <InlineFeedback msg={addServerMsg} />
+            <div style={{ display: 'flex', gap: '0.5rem', marginInlineStart: 'auto' }}>
+              <button type="button" className="btn" onClick={() => setAddModalOpen(false)}>
+                取消
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={addingServer || (authMode === 'api_key' && !selectedEmbyUserId)}
+              >
+                <CheckCircle2 size={16} />
+                <span>{addingServer ? '正在连接...' : '验证并添加'}</span>
+              </button>
+            </div>
+          </div>
+        </form>
+      </ModalDialog>
+
+      {/* Modal: Edit Emby Server + Manage Libraries */}
+      <ModalDialog
+        open={Boolean(editingServer)}
+        title={editingServer ? `编辑服务器 · ${editingServer.name}` : '编辑服务器'}
+        subtitle="修改连接信息、凭据，或开关该服务器下各个媒体库的同步与显示"
+        maxWidth={720}
+        onClose={() => setEditingServerId(null)}
+      >
+        {editingServer && (
+          <div className="form-stack" style={{ gap: '1.25rem' }}>
+            <form onSubmit={handleSaveEditServer} className="form-stack">
+              <div className="stats-two-col">
+                <div className="field">
+                  <label htmlFor="edit-emby-alias">服务器备注名 *</label>
+                  <input
+                    id="edit-emby-alias"
+                    type="text"
+                    className="input"
+                    required
+                    value={editName}
+                    onChange={(e) => setEditName(e.target.value)}
+                  />
+                </div>
+
+                <div className="field">
+                  <label htmlFor="edit-emby-url">Emby 服务器地址 *</label>
+                  <div className="protocol-input-row">
+                    <select
+                      aria-label="协议类型"
+                      className="select protocol-select"
+                      value={editProtocol}
+                      onChange={(e) => setEditProtocol(e.target.value as 'http://' | 'https://')}
+                    >
+                      <option value="http://">http://</option>
+                      <option value="https://">https://</option>
+                    </select>
+                    <input
+                      id="edit-emby-url"
+                      type="text"
+                      className="input"
+                      required
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={editHost}
+                      onChange={(e) => handleHostChange(e.target.value, setEditProtocol, setEditHost)}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: '1.25rem', flexWrap: 'wrap' }}>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={editEnabled}
+                    onChange={(e) => setEditEnabled(e.target.checked)}
+                  />
+                  <span>启用定时轮询同步</span>
+                </label>
+
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={editChangeCreds}
+                    onChange={(e) => setEditChangeCreds(e.target.checked)}
+                  />
+                  <span>重新修改认证方式 / 密码 / API Key</span>
+                </label>
+              </div>
+
+              {editChangeCreds && (
+                <div className="server-card form-stack">
+                  <div style={{ display: 'flex', gap: '1.25rem', flexWrap: 'wrap' }}>
+                    <label className="checkbox-row">
+                      <input
+                        type="radio"
+                        name="editEmbyAuthMode"
+                        checked={editAuthMode === 'user_token'}
+                        onChange={() => setEditAuthMode('user_token')}
+                      />
+                      <span>账号密码</span>
+                    </label>
+                    <label className="checkbox-row">
+                      <input
+                        type="radio"
+                        name="editEmbyAuthMode"
+                        checked={editAuthMode === 'api_key'}
+                        onChange={() => setEditAuthMode('api_key')}
+                      />
+                      <span>EMBY API KEY</span>
+                    </label>
+                  </div>
+
+                  {editAuthMode === 'user_token' ? (
+                    <div className="stats-two-col">
+                      <div className="field">
+                        <label htmlFor="edit-emby-user">Emby 用户名 *</label>
+                        <input
+                          id="edit-emby-user"
+                          type="text"
+                          className="input"
+                          required
+                          value={editUsername}
+                          onChange={(e) => setEditUsername(e.target.value)}
+                        />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="edit-emby-pass">Emby 密码（无密码可留空）</label>
+                        <div className="input-row">
+                          <input
+                            id="edit-emby-pass"
+                            type={showEditPass ? 'text' : 'password'}
+                            className="input"
+                            value={editPassword}
+                            onChange={(e) => setEditPassword(e.target.value)}
+                            placeholder="输入新密码以重新换取 Token"
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-icon"
+                            aria-label={showEditPass ? '隐藏密码' : '显示密码'}
+                            onClick={() => setShowEditPass((v) => !v)}
+                          >
+                            {showEditPass ? <EyeOff size={16} /> : <Eye size={16} />}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="form-stack">
+                      <div className="field">
+                        <label htmlFor="edit-emby-apikey">EMBY API KEY *</label>
+                        <div className="input-row">
+                          <input
+                            id="edit-emby-apikey"
+                            type="password"
+                            className="input"
+                            required
+                            value={editApiKey}
+                            onChange={(e) => setEditApiKey(e.target.value)}
+                            placeholder="填写新的 API Key"
+                          />
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={editProbing || !editHost || !editApiKey}
+                            onClick={() => void handleEditProbeApiKey()}
+                          >
+                            {editProbing ? '读取中...' : '读取用户列表'}
+                          </button>
+                        </div>
+                      </div>
+
+                      {editProbedUsers.length > 0 && (
+                        <div className="field">
+                          <label htmlFor="edit-emby-target-user">选择 Emby 用户 *</label>
+                          <select
+                            id="edit-emby-target-user"
+                            className="select"
+                            value={editSelectedEmbyUserId}
+                            onChange={(e) => setEditSelectedEmbyUserId(e.target.value)}
+                          >
+                            {editProbedUsers.map((u) => (
+                              <option key={u.id} value={u.id}>
+                                {u.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="action-row">
+                <button
+                  type="submit"
+                  className="btn btn-primary btn-sm"
+                  disabled={savingEdit || (editChangeCreds && editAuthMode === 'api_key' && !editApiKey)}
+                >
+                  {savingEdit ? '保存中...' : '保存服务器配置'}
+                </button>
+                <InlineFeedback msg={editServerMsg} />
+              </div>
+            </form>
+
+            <hr style={{ border: 'none', borderBlockStart: '1px solid var(--border)', margin: 0 }} />
+
+            <div className="form-stack" style={{ gap: '0.65rem' }}>
+              <div className="section-header" style={{ marginBlockEnd: 0 }}>
+                <strong style={{ fontSize: '0.94rem' }}>媒体库同步与显示开关</strong>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={async () => {
+                    setEditServerMsg(null);
+                    try {
+                      await api.refreshLibraries(editingServer.id);
+                      await loadServers();
+                      onDataChanged();
+                      setEditServerMsg({ type: 'info', text: '已刷新媒体库列表。' });
+                    } catch (err) {
+                      setEditServerMsg({
+                        type: 'error',
+                        text: err instanceof Error ? err.message : '刷新媒体库失败',
+                      });
+                    }
+                  }}
+                >
+                  <RefreshCw size={14} /> 刷新媒体库
+                </button>
+              </div>
+              <div className="muted" style={{ fontSize: '0.8rem' }}>
+                「后台同步」决定是否拉取该库；「在页面显示」控制是否在概览、观影历史和统计中展示（关闭不会删除已有历史）。
+              </div>
+              {editingServer.libraries.length === 0 ? (
+                <div className="muted">暂无媒体库，请点击「刷新媒体库」。</div>
+              ) : (
+                <div className="lib-table">
+                  {editingServer.libraries.map((lib) => (
+                    <div key={lib.id} className="lib-row">
+                      <div>
+                        <strong style={{ fontSize: '0.88rem' }}>{lib.name}</strong>
+                        <span className="muted" style={{ marginInlineStart: '0.4rem', fontSize: '0.78rem' }}>
+                          ({lib.collectionType})
+                        </span>
+                      </div>
+                      <div className="lib-toggles">
+                        <label className="checkbox-row" style={{ fontSize: '0.84rem' }}>
+                          <input
+                            type="checkbox"
+                            checked={lib.syncEnabled}
+                            onChange={(e) =>
+                              void handleToggleLibrary(editingServer.id, lib, {
+                                syncEnabled: e.target.checked,
+                              })
+                            }
+                          />
+                          <span>后台同步</span>
+                        </label>
+                        <label className="checkbox-row" style={{ fontSize: '0.84rem' }}>
+                          <input
+                            type="checkbox"
+                            checked={lib.isVisible}
+                            disabled={!lib.syncEnabled}
+                            onChange={(e) =>
+                              void handleToggleLibrary(editingServer.id, lib, {
+                                isVisible: e.target.checked,
+                              })
+                            }
+                          />
+                          <span>在页面显示</span>
+                        </label>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </ModalDialog>
+
+      {/* Modal: Admin OIDC Config */}
+      {user.isAdmin && adminSettings && (
+        <ModalDialog
+          open={oidcModalOpen}
+          title="配置 Authentik / Google OIDC 登录"
+          subtitle="保存后立即生效，无需重启容器"
+          maxWidth={740}
+          onClose={() => setOidcModalOpen(false)}
+        >
+          <form onSubmit={handleSaveOidc} className="form-stack" style={{ gap: '1.15rem' }}>
+            <div className="server-card">
+              <div className="server-card-head">
+                <strong>Authentik（通用 OIDC）</strong>
+                <div className="lib-toggles">
+                  <label className="checkbox-row" style={{ fontSize: '0.86rem' }}>
+                    <input
+                      type="checkbox"
+                      checked={authkEnabled}
+                      onChange={(e) => setAuthkEnabled(e.target.checked)}
+                    />
+                    <span>启用登录</span>
+                  </label>
+                  <label className="checkbox-row" style={{ fontSize: '0.86rem' }}>
+                    <input
+                      type="checkbox"
+                      checked={authkAllowReg}
+                      onChange={(e) => setAuthkAllowReg(e.target.checked)}
+                    />
+                    <span>允许新用户自动注册</span>
+                  </label>
+                </div>
+              </div>
+
+              <div className="field">
+                <span className="muted" style={{ fontSize: '0.8rem' }}>
+                  Authentik 后台 Redirect URI 请填：
+                </span>
+                <div className="code-copy-box">{adminSettings.authentik.callbackUrl}</div>
+              </div>
+
+              <div className="stats-two-col">
+                <div className="field">
+                  <label htmlFor="authk-name">按钮名称</label>
+                  <input
+                    id="authk-name"
+                    type="text"
+                    className="input"
+                    value={authkName}
+                    onChange={(e) => setAuthkName(e.target.value)}
+                    placeholder="Authentik"
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="authk-issuer">Issuer URL</label>
+                  <input
+                    id="authk-issuer"
+                    type="url"
+                    className="input"
+                    value={authkIssuer}
+                    onChange={(e) => setAuthkIssuer(e.target.value)}
+                    placeholder="https://auth.example.com/application/o/embytracktv"
+                  />
+                </div>
+              </div>
+
+              <div className="stats-two-col">
+                <div className="field">
+                  <label htmlFor="authk-cid">Client ID</label>
+                  <input
+                    id="authk-cid"
+                    type="text"
+                    className="input"
+                    value={authkClientId}
+                    onChange={(e) => setAuthkClientId(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="authk-csec">Client Secret</label>
+                  <input
+                    id="authk-csec"
+                    type="password"
+                    className="input"
+                    value={authkSecret}
+                    onChange={(e) => setAuthkSecret(e.target.value)}
+                    placeholder={
+                      adminSettings.authentik.hasClientSecret
+                        ? '已加密保存（留空则保持不变）'
+                        : '填写 Client Secret'
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="field">
+                <label htmlFor="authk-scopes">Scopes</label>
+                <input
+                  id="authk-scopes"
+                  type="text"
+                  className="input"
+                  value={authkScopes}
+                  onChange={(e) => setAuthkScopes(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="server-card">
+              <div className="server-card-head">
+                <strong>Google 登录</strong>
+                <div className="lib-toggles">
+                  <label className="checkbox-row" style={{ fontSize: '0.86rem' }}>
+                    <input
+                      type="checkbox"
+                      checked={googleEnabled}
+                      onChange={(e) => setGoogleEnabled(e.target.checked)}
+                    />
+                    <span>启用登录</span>
+                  </label>
+                  <label className="checkbox-row" style={{ fontSize: '0.86rem' }}>
+                    <input
+                      type="checkbox"
+                      checked={googleAllowReg}
+                      onChange={(e) => setGoogleAllowReg(e.target.checked)}
+                    />
+                    <span>允许新用户注册（公网建议关闭防陌生人注册）</span>
+                  </label>
+                </div>
+              </div>
+
+              <div className="field">
+                <span className="muted" style={{ fontSize: '0.8rem' }}>
+                  Google Cloud Console 回调地址（Authorized redirect URI）请填：
+                </span>
+                <div className="code-copy-box">{adminSettings.google.callbackUrl}</div>
+              </div>
+
+              <div className="stats-two-col">
+                <div className="field">
+                  <label htmlFor="google-cid">Client ID</label>
+                  <input
+                    id="google-cid"
+                    type="text"
+                    className="input"
+                    value={googleClientId}
+                    onChange={(e) => setGoogleClientId(e.target.value)}
+                    placeholder="xxx.apps.googleusercontent.com"
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="google-csec">Client Secret</label>
+                  <input
+                    id="google-csec"
+                    type="password"
+                    className="input"
+                    value={googleSecret}
+                    onChange={(e) => setGoogleSecret(e.target.value)}
+                    placeholder={
+                      adminSettings.google.hasClientSecret
+                        ? '已加密保存（留空则保持不变）'
+                        : '填写 Client Secret'
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="action-row" style={{ justifyContent: 'space-between' }}>
+              <InlineFeedback msg={oidcModalMsg} />
+              <div style={{ display: 'flex', gap: '0.5rem', marginInlineStart: 'auto' }}>
+                <button type="button" className="btn" onClick={() => setOidcModalOpen(false)}>
+                  取消
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={savingOidc}>
+                  {savingOidc ? '保存中...' : '保存配置'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </ModalDialog>
+      )}
+
+      {/* Confirm: Remove Emby Server */}
       <ConfirmDialog
         open={Boolean(deleteTarget)}
         title="移除这台 Emby 服务器？"
@@ -1061,6 +1499,21 @@ export function SettingsPage({
         onExtraCheckboxChange={setKeepHistoryOnDelete}
         onConfirm={() => void handleDeleteServer()}
         onClose={() => setDeleteTarget(null)}
+      />
+
+      {/* Confirm: Delete User + All User Records */}
+      <ConfirmDialog
+        open={Boolean(deleteUserTarget)}
+        title="彻底删除该用户？"
+        description={
+          deleteUserTarget
+            ? `确定删除用户「${deleteUserTarget.displayName} (@${deleteUserTarget.username})」吗？该账号绑定的所有 Emby 服务器配置、媒体库设置、全部观影历史与登录会话都会一并永久清除，无法恢复。`
+            : ''
+        }
+        confirmLabel="确认彻底删除"
+        destructive
+        onConfirm={() => void handleConfirmDeleteUser()}
+        onClose={() => setDeleteUserTarget(null)}
       />
     </div>
   );

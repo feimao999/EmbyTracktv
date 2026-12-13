@@ -41,9 +41,7 @@ interface PendingOidcState {
 const discoveryCache = new Map<string, { doc: OidcDiscoveryDoc; fetchedAt: number }>();
 const pendingOidcStates = new Map<string, PendingOidcState>();
 
-export function isLocalAuthEnabled(database: AppDatabase, config: AppConfig): boolean {
-  const stored = database.getSetting('local_auth_enabled');
-  if (stored !== null) return stored === 'true';
+export function isLocalAuthEnabled(_database: AppDatabase, config: AppConfig): boolean {
   return config.allowLocalAuthEnv;
 }
 

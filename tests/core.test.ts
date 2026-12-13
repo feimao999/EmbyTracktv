@@ -59,7 +59,7 @@ test('crypto helpers encrypt/decrypt and hash passwords securely', () => {
   assert.equal(verifyPassword('WrongPass', pwHash), false);
 });
 
-test('end-to-end v1.2: global sync interval, local admin lock, Resume native order, Latest, lazy images & multi-Emby merge', async () => {
+test('end-to-end v1.3: 10m default sync, no history import, server edit, user delete cascade, Resume order & Latest', async () => {
   const tempDir = createTempDir();
   const posterDir = path.join(tempDir, 'posters');
   fs.mkdirSync(posterDir, { recursive: true });
@@ -294,7 +294,7 @@ test('end-to-end v1.2: global sync interval, local admin lock, Resume native ord
     publicUrl: 'https://watch.example.com',
     appSecret: 'unit-test-secret-value-at-least-32-chars',
     cookieSecure: false,
-    defaultSyncIntervalMinutes: 60,
+    defaultSyncIntervalMinutes: 10,
     allowLocalAuthEnv: true,
     tmdbApiKeyEnv: '',
     envOidcDefaults: {},
@@ -310,7 +310,7 @@ test('end-to-end v1.2: global sync interval, local admin lock, Resume native ord
     // 1. Health & version check
     const health = await admin.request('/api/health');
     assert.equal(health.status, 200);
-    assert.equal(health.json.version, '1.2.0');
+    assert.equal(health.json.version, '1.3.0');
 
     // 2. Register local admin
     const reg = await admin.request('/api/auth/register', {
@@ -321,12 +321,13 @@ test('end-to-end v1.2: global sync interval, local admin lock, Resume native ord
     const localAdminId = reg.json.user.id;
 
     // Add a second OIDC admin so admin count > 1, then verify local admin STILL cannot be revoked!
-    database.db
+    const oidcInsert = database.db
       .prepare(`
         INSERT INTO users (username, display_name, auth_provider, provider_subject, is_admin, sync_interval_minutes)
-        VALUES ('feimao', 'Feimao', 'authentik', 'sub-1', 1, 60)
+        VALUES ('feimao', 'Feimao', 'authentik', 'sub-1', 1, 10)
       `)
       .run();
+    const oidcUserId = Number(oidcInsert.lastInsertRowid);
 
     const revokeLocal = await admin.request(`/api/auth/admin/users/${localAdminId}`, {
       method: 'PATCH',
@@ -335,9 +336,13 @@ test('end-to-end v1.2: global sync interval, local admin lock, Resume native ord
     assert.equal(revokeLocal.status, 400);
     assert.match(revokeLocal.json.error, /本地管理员权限不可撤销/);
 
-    // 3. Global sync interval defaults to 60 and can be updated by admin
+    // Cannot delete self
+    const delSelf = await admin.request(`/api/auth/admin/users/${localAdminId}`, { method: 'DELETE' });
+    assert.equal(delSelf.status, 400);
+
+    // 3. Global sync interval defaults to 10 and can be updated by admin
     const me = await admin.request('/api/auth/me');
-    assert.equal(me.json.adminSettings.syncIntervalMinutes, 60);
+    assert.equal(me.json.adminSettings.syncIntervalMinutes, 10);
 
     const setIntervalRes = await admin.request('/api/auth/admin/settings', {
       method: 'PATCH',
@@ -346,7 +351,7 @@ test('end-to-end v1.2: global sync interval, local admin lock, Resume native ord
     assert.equal(setIntervalRes.status, 200);
     assert.equal(setIntervalRes.json.syncIntervalMinutes, 30);
 
-    // 4. Add Emby server and run synchronous wait=true sync for deterministic assertion
+    // 4. Add Emby server -> baseline only (NO past history imported!)
     const add = await admin.request('/api/servers', {
       method: 'POST',
       body: JSON.stringify({
@@ -355,7 +360,6 @@ test('end-to-end v1.2: global sync interval, local admin lock, Resume native ord
         name: '家里NAS',
         username: 'AdminEmby',
         password: 'pw',
-        importHistory: true,
       }),
     });
     assert.equal(add.status, 201);
@@ -363,7 +367,16 @@ test('end-to-end v1.2: global sync interval, local admin lock, Resume native ord
 
     const syncRes = await admin.request(`/api/servers/${srvId}/sync?wait=true`, { method: 'POST' });
     assert.equal(syncRes.status, 200);
+    assert.equal(syncRes.json.result.eventsAdded, 0); // Past Emby history is NOT imported!
     assert.equal(syncRes.json.result.latestCount, 1);
+
+    // Edit existing server name & baseUrl
+    const editRes = await admin.request(`/api/servers/${srvId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name: '客厅主服', baseUrl: mockEmby1.baseUrl, enabled: true }),
+    });
+    assert.equal(editRes.status, 200);
+    assert.equal(editRes.json.server.name, '客厅主服');
 
     // Async sync returns 202 immediately without blocking!
     const asyncSync = await admin.request('/api/servers/sync-all', { method: 'POST' });
@@ -374,6 +387,7 @@ test('end-to-end v1.2: global sync interval, local admin lock, Resume native ord
     // 5. Verify Resume native order (狼与香辛料 MUST be #1 before 名侦探柯南!) + Latest!
     const dash = await admin.request('/api/dashboard?tzOffset=480');
     assert.equal(dash.status, 200);
+    assert.equal(dash.json.summary.totalWatches, 0);
     assert.equal(dash.json.upNext.length, 2);
     assert.equal(dash.json.upNext[0].seriesTitle, '狼与香辛料');
     assert.equal(dash.json.upNext[1].seriesTitle, '名侦探柯南');
@@ -382,17 +396,39 @@ test('end-to-end v1.2: global sync interval, local admin lock, Resume native ord
     assert.equal(dash.json.latest[0].title, '沙丘2');
     assert(dash.json.latest[0].posterUrl);
 
-    // 6. Verify lazy on-demand image caching works (fetches from Emby on first GET and saves to disk!)
+    // 6. Verify lazy on-demand image caching works
     const posterResp = await admin.request(dash.json.upNext[0].posterUrl);
     assert.equal(posterResp.status, 200);
     const latestPosterResp = await admin.request(dash.json.latest[0].posterUrl);
     assert.equal(latestPosterResp.status, 200);
 
-    // 7. Rewatch works cleanly on incremental sync
+    // 7. New watch / rewatch AFTER binding IS recorded cleanly with date & availableYears
     emby1MoviePlayCount = 2;
     emby1MovieLastPlayed = '2026-12-12T11:00:00.000Z';
     const rewatchSync = await admin.request(`/api/servers/${srvId}/sync?wait=true`, { method: 'POST' });
     assert.equal(rewatchSync.json.result.eventsAdded, 1);
+
+    const hist = await admin.request('/api/history?tzOffset=480');
+    assert.equal(hist.status, 200);
+    assert.equal(hist.json.total, 1);
+    assert.deepEqual(hist.json.availableYears, ['2026']);
+
+    // 8. Deleting another user wipes all their servers & watch events cleanly
+    const mediaRow = database.db.prepare('SELECT id FROM media_items LIMIT 1').get() as { id: number };
+    database.db
+      .prepare(`
+        INSERT INTO watch_events (user_id, media_item_id, server_name, library_name, watched_at, date_known, runtime_minutes, source)
+        VALUES (?, ?, 'OtherSrv', '电影', '2026-12-12T12:00:00.000Z', 1, 120, 'emby_poll')
+      `)
+      .run(oidcUserId, mediaRow.id);
+
+    const delOther = await admin.request(`/api/auth/admin/users/${oidcUserId}`, { method: 'DELETE' });
+    assert.equal(delOther.status, 200);
+    assert.equal(delOther.json.deletedWatchEvents, 1);
+    const leftover = database.db
+      .prepare('SELECT COUNT(*) as cnt FROM watch_events WHERE user_id = ?')
+      .get(oidcUserId) as { cnt: number };
+    assert.equal(leftover.cnt, 0);
   } finally {
     appServer.close();
     mockEmby1.server.close();

@@ -184,7 +184,7 @@ function getDeduplicatedUpNext(database: AppDatabase, userId: number) {
       posterUrl: mediaPosterUrl(row),
       backdropUrl: mediaBackdropUrl(row),
     });
-    if (result.length >= 24) break;
+    if (result.length >= 12) break;
   }
 
   return result;
@@ -227,7 +227,7 @@ function getDeduplicatedLatest(database: AppDatabase, userId: number) {
       libraryName: row.libraryName,
       posterUrl: row.posterPath || row.posterSourceJson ? `/api/latest/${row.id}/poster` : null,
     });
-    if (result.length >= 18) break;
+    if (result.length >= 12) break;
   }
   return result;
 }
@@ -359,7 +359,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
         JOIN media_items m ON m.id = we.media_item_id
         WHERE we.user_id = ? AND we.deleted_at IS NULL AND we.date_known = 1 AND ${VISIBLE_LIBRARY_CLAUSE}
         ORDER BY we.watched_at DESC, we.id DESC
-        LIMIT 16
+        LIMIT 10
       `)
       .all(userId)
       .map((r) => {
@@ -409,17 +409,13 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
     const type = String(req.query.type || 'all');
     const serverId = req.query.serverId ? Number(req.query.serverId) : null;
     const dateFilter = String(req.query.date || '').trim();
-    const includeUndated = req.query.includeUndated === 'true';
     const page = Math.max(1, Number(req.query.page || 1));
     const limit = Math.min(100, Math.max(10, Number(req.query.limit || 48)));
     const offset = (page - 1) * limit;
 
-    const conditions = ['we.user_id = ?', 'we.deleted_at IS NULL', VISIBLE_LIBRARY_CLAUSE];
+    const conditions = ['we.user_id = ?', 'we.deleted_at IS NULL', 'we.date_known = 1', VISIBLE_LIBRARY_CLAUSE];
     const params: (string | number)[] = [userId];
 
-    if (!includeUndated || dateFilter) {
-      conditions.push('we.date_known = 1');
-    }
     if (type === 'movie' || type === 'episode') {
       conditions.push('m.media_type = ?');
       params.push(type);
@@ -457,6 +453,12 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
     const calendarCounts = Array.from(calendarMap.entries())
       .map(([date, info]) => ({ date, count: info.count, minutes: info.minutes }))
       .sort((a, b) => a.date.localeCompare(b.date));
+
+    const yearSet = new Set<string>();
+    for (const c of calendarCounts) {
+      yearSet.add(c.date.slice(0, 4));
+    }
+    const availableYears = Array.from(yearSet).sort((a, b) => b.localeCompare(a));
 
     let whereSql = baseWhereSql;
     const itemParams = [...params];
@@ -512,6 +514,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       limit,
       items,
       calendarCounts,
+      availableYears,
       libraries: getUserLibrariesFlat(database, userId),
     });
   });

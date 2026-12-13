@@ -1,4 +1,4 @@
-import { Calendar, Clock, Film, Flame, PlayCircle, Plus, Sparkles, Tv } from 'lucide-react';
+import { Clock, Film, Flame, PlayCircle, Plus, Sparkles, Tv } from 'lucide-react';
 import {
   DashboardData,
   formatDateTime,
@@ -6,13 +6,10 @@ import {
   formatEpisodeCode,
   formatTimeShort,
 } from '../api';
-import { Heatmap } from '../components/Heatmap';
-import { LibraryFilterBar } from '../components/LibraryFilterBar';
 
 interface HomePageProps {
   data: DashboardData | null;
   loading: boolean;
-  onRefresh: () => void;
   onGoSettings: () => void;
   onGoHistory: () => void;
 }
@@ -20,7 +17,6 @@ interface HomePageProps {
 export function HomePage({
   data,
   loading,
-  onRefresh,
   onGoSettings,
   onGoHistory,
 }: HomePageProps) {
@@ -48,8 +44,6 @@ export function HomePage({
           </button>
         </section>
       )}
-
-      <LibraryFilterBar libraries={data.libraries} onChanged={onRefresh} />
 
       <section className="kpi-grid" aria-label="核心观影统计">
         <div className="kpi-card">
@@ -90,7 +84,6 @@ export function HomePage({
           <h2 className="section-title">
             <PlayCircle size={18} /> 正在追更与继续观看
           </h2>
-          <span className="muted">按最近观看倒序 · 已跨多台 Emby 自动去重</span>
         </div>
 
         {data.upNext.length === 0 ? (
@@ -113,12 +106,6 @@ export function HomePage({
                   : item.year
                     ? `${item.year} · 电影`
                     : '电影';
-              const badgeText =
-                item.kind === 'resume'
-                  ? item.progressPercent >= 1
-                    ? `继续 ${Math.round(item.progressPercent)}%`
-                    : epCode || '继续观看'
-                  : epCode || '下一集';
 
               return (
                 <article key={`${item.kind}-${item.id}`} className="media-card">
@@ -129,15 +116,6 @@ export function HomePage({
                       <div className="poster-fallback">
                         {item.mediaType === 'movie' ? <Film size={24} /> : <Tv size={24} />}
                         <span>{mainTitle}</span>
-                      </div>
-                    )}
-                    <span className="card-badge">{badgeText}</span>
-                    {item.kind === 'resume' && item.progressPercent >= 1 && (
-                      <div className="progress-track">
-                        <div
-                          className="progress-fill"
-                          style={{ inlineSize: `${Math.min(100, item.progressPercent)}%` }}
-                        />
                       </div>
                     )}
                   </div>
@@ -166,7 +144,6 @@ export function HomePage({
             <h2 className="section-title">
               <Sparkles size={18} /> 最新入库
             </h2>
-            <span className="muted">来自已显示的 Emby 媒体库</span>
           </div>
 
           <div className="poster-grid">
@@ -181,9 +158,6 @@ export function HomePage({
                       <span>{item.title}</span>
                     </div>
                   )}
-                  <span className="card-badge">
-                    {item.mediaType === 'movie' ? '电影' : '剧集'}
-                  </span>
                 </div>
                 <div className="media-card-body">
                   <span className="media-title" title={item.title}>
@@ -202,17 +176,6 @@ export function HomePage({
           </div>
         </section>
       )}
-
-      <section className="section">
-        <div className="section-header">
-          <h2 className="section-title">
-            <Calendar size={18} /> 近 365 天观影热力图
-          </h2>
-        </div>
-        <div className="card">
-          <Heatmap points={data.heatmap} year="all" />
-        </div>
-      </section>
 
       <section className="section">
         <div className="section-header">

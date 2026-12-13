@@ -177,8 +177,7 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
 
   router.patch('/admin/settings', requireAdmin, (req: AuthedRequest, res) => {
     try {
-      const { localAuthEnabled, syncIntervalMinutes, authentik, google } = req.body as {
-        localAuthEnabled?: boolean;
+      const { syncIntervalMinutes, authentik, google } = req.body as {
         syncIntervalMinutes?: number;
         authentik?: {
           name?: string;
@@ -207,29 +206,6 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
       if (typeof syncIntervalMinutes === 'number' && Number.isFinite(syncIntervalMinutes)) {
         const clamped = setGlobalSyncIntervalMinutes(database, syncIntervalMinutes);
         logger.info('admin', `全站定时轮询间隔已更新为 ${clamped} 分钟`);
-      }
-
-      if (localAuthEnabled === false) {
-        const activeOidc = getActiveOidcProviders(database, config);
-        if (activeOidc.length === 0) {
-          res.status(400).json({
-            error: '请先配置并启用至少一个 OIDC 登录方式（Authentik 或 Google），再关闭本地管理员登录',
-          });
-          return;
-        }
-        const oidcAdmin = database.db
-          .prepare("SELECT id FROM users WHERE auth_provider != 'local' AND is_admin = 1 LIMIT 1")
-          .get();
-        if (!oidcAdmin) {
-          res.status(400).json({
-            error: '请先在下方用户列表中将至少一个 Authentik / Google 账号授权为管理员，防止关闭本地登录后锁死后台',
-          });
-          return;
-        }
-      }
-
-      if (typeof localAuthEnabled === 'boolean') {
-        database.setSetting('local_auth_enabled', String(localAuthEnabled));
       }
 
       res.json(buildAdminSettingsPayload(database, config));
@@ -292,6 +268,64 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
       .prepare('SELECT * FROM users WHERE id = ?')
       .get(targetId) as unknown as UserRow;
     res.json({ user: serializeUser(updated) });
+  });
+
+  router.delete('/admin/users/:id', requireAdmin, (req: AuthedRequest, res) => {
+    const targetId = Number(req.params.id);
+    if (!Number.isFinite(targetId)) {
+      res.status(400).json({ error: '无效的用户 ID' });
+      return;
+    }
+
+    if (targetId === req.user!.id) {
+      res.status(400).json({ error: '不能删除当前正在登录的账号' });
+      return;
+    }
+
+    const target = database.db
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .get(targetId) as unknown as UserRow | undefined;
+    if (!target) {
+      res.status(404).json({ error: '用户不存在' });
+      return;
+    }
+
+    if (target.is_admin === 1) {
+      const adminCount = (
+        database.db.prepare('SELECT COUNT(*) as cnt FROM users WHERE is_admin = 1').get() as {
+          cnt: number;
+        }
+      ).cnt;
+      if (adminCount <= 1) {
+        res.status(400).json({ error: '系统至少需要保留一位管理员' });
+        return;
+      }
+    }
+
+    database.db.exec('BEGIN');
+    try {
+      const delEvents = database.db.prepare('DELETE FROM watch_events WHERE user_id = ?').run(targetId);
+      database.db.prepare('DELETE FROM up_next_items WHERE user_id = ?').run(targetId);
+      database.db.prepare('DELETE FROM latest_items WHERE user_id = ?').run(targetId);
+      database.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(targetId);
+      const delServers = database.db.prepare('DELETE FROM emby_servers WHERE user_id = ?').run(targetId);
+      database.db.prepare('DELETE FROM users WHERE id = ?').run(targetId);
+      database.db.exec('COMMIT');
+
+      logger.info('admin', `管理员 ${req.user!.username} 删除了用户 ${target.username} 及其全部记录`, {
+        deletedWatchEvents: delEvents.changes,
+        deletedServers: delServers.changes,
+      });
+      res.json({
+        ok: true,
+        deletedWatchEvents: delEvents.changes,
+        deletedServers: delServers.changes,
+      });
+    } catch (err) {
+      database.db.exec('ROLLBACK');
+      logger.error('admin', `删除用户 #${targetId} 失败`, err);
+      res.status(500).json({ error: '删除用户失败，请稍后重试' });
+    }
   });
 
   router.get('/oidc/:provider/start', async (req, res) => {

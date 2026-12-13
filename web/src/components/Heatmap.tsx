@@ -4,6 +4,8 @@ import { formatDuration, HeatmapPoint } from '../api';
 interface HeatmapProps {
   points: HeatmapPoint[];
   year?: string; // 'all' (last 365 days) or '2026'
+  selectedDate?: string;
+  onSelectDate?: (date: string) => void;
 }
 
 function getLevel(count: number): number {
@@ -18,8 +20,8 @@ function fmtDate(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-export function Heatmap({ points, year = 'all' }: HeatmapProps) {
-  const [selected, setSelected] = useState<{ date: string; count: number; minutes: number } | null>(null);
+export function Heatmap({ points, year = 'all', selectedDate, onSelectDate }: HeatmapProps) {
+  const [hovered, setHovered] = useState<{ date: string; count: number; minutes: number } | null>(null);
 
   const cells = useMemo(() => {
     const map = new Map<string, { count: number; minutes: number }>();
@@ -40,7 +42,7 @@ export function Heatmap({ points, year = 'all' }: HeatmapProps) {
       start.setDate(start.getDate() - 364);
     }
 
-    // Pad start back to Sunday so rows align cleanly Mon-Sun / Sun-Sat
+    // Pad start back to Sunday so rows align cleanly Sun-Sat
     const paddedStart = new Date(start);
     paddedStart.setDate(paddedStart.getDate() - paddedStart.getDay());
 
@@ -61,6 +63,16 @@ export function Heatmap({ points, year = 'all' }: HeatmapProps) {
     return list;
   }, [points, year]);
 
+  const activeInfo = useMemo(() => {
+    if (hovered) return hovered;
+    if (selectedDate) {
+      const match = cells.find((c) => c.inRange && c.date === selectedDate);
+      if (match) return match;
+      return { date: selectedDate, count: 0, minutes: 0 };
+    }
+    return null;
+  }, [hovered, selectedDate, cells]);
+
   return (
     <div>
       <div className="heatmap-wrap">
@@ -72,10 +84,16 @@ export function Heatmap({ points, year = 'all' }: HeatmapProps) {
                 type="button"
                 className="heatmap-cell"
                 data-level={getLevel(cell.count)}
-                title={`${cell.date}：观看 ${cell.count} 项 · ${formatDuration(cell.minutes)}`}
+                data-selected={selectedDate === cell.date ? 'true' : undefined}
+                aria-pressed={onSelectDate ? selectedDate === cell.date : undefined}
+                title={`${cell.date}：观看 ${cell.count} 项${cell.minutes > 0 ? ` · ${formatDuration(cell.minutes)}` : ''}`}
                 aria-label={`${cell.date}，观看 ${cell.count} 项`}
-                onMouseEnter={() => setSelected(cell)}
-                onClick={() => setSelected(cell)}
+                onMouseEnter={() => setHovered(cell)}
+                onMouseLeave={() => setHovered(null)}
+                onClick={() => {
+                  setHovered(cell);
+                  if (onSelectDate) onSelectDate(cell.date);
+                }}
               />
             ) : (
               <span key={cell.date} style={{ inlineSize: 12, blockSize: 12 }} />
@@ -85,9 +103,11 @@ export function Heatmap({ points, year = 'all' }: HeatmapProps) {
       </div>
       <div className="heatmap-footer">
         <span>
-          {selected
-            ? `${selected.date}：观看 ${selected.count} 项${selected.minutes > 0 ? ` · ${formatDuration(selected.minutes)}` : ''}`
-            : '点击或悬停日期方块查看当日观影详情'}
+          {activeInfo
+            ? `${activeInfo.date}：观看 ${activeInfo.count} 项${activeInfo.minutes > 0 ? ` · ${formatDuration(activeInfo.minutes)}` : ''}`
+            : onSelectDate
+              ? '点击任意日期方块，即可筛选当天观影记录'
+              : '点击或悬停日期方块查看当日观影详情'}
         </span>
         <span className="heatmap-legend" aria-hidden="true">
           <span>少</span>
