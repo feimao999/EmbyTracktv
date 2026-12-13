@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction } from 'express';
 import { AppConfig, OidcProviderConfig } from './config.js';
 import { AppDatabase, UserRow } from './db.js';
+import { logger } from './logger.js';
 import {
   decryptSecret,
   encryptSecret,
@@ -230,6 +231,88 @@ export function getUserFromSessionToken(database: AppDatabase, rawToken: string 
 export function deleteSession(database: AppDatabase, rawToken: string | undefined): void {
   if (!rawToken) return;
   database.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256Hex(rawToken));
+}
+
+export function clearAllSessions(database: AppDatabase): number {
+  const res = database.db.prepare('DELETE FROM sessions').run();
+  return Number(res.changes || 0);
+}
+
+export function applyLocalAdminResetFromEnv(
+  database: AppDatabase,
+  config: AppConfig,
+): { action: 'none' | 'reset' | 'recreated' | 'invalid'; username?: string } {
+  const newPassword = config.resetLocalAdminPassword;
+  if (!newPassword) {
+    return { action: 'none' };
+  }
+  if (newPassword.length < 6) {
+    logger.warn('auth', 'RESET_LOCAL_ADMIN_PASSWORD 长度至少需要 6 位，已忽略本次重置');
+    return { action: 'invalid' };
+  }
+
+  let requestedUsername: string | undefined;
+  if (config.resetLocalAdminUsername) {
+    const clean = config.resetLocalAdminUsername.trim().toLowerCase();
+    if (/^[a-z0-9._-]{3,32}$/.test(clean)) {
+      requestedUsername = clean;
+    } else {
+      logger.warn('auth', 'RESET_LOCAL_ADMIN_USERNAME 格式无效（需 3~32 位字母/数字/._-），将保持原用户名或默认 admin');
+    }
+  }
+
+  const hash = hashPassword(newPassword);
+  const existing = database.db
+    .prepare("SELECT * FROM users WHERE auth_provider = 'local' ORDER BY id ASC LIMIT 1")
+    .get() as unknown as UserRow | undefined;
+
+  if (existing) {
+    let nextUsername = existing.username;
+    if (requestedUsername && requestedUsername !== existing.username) {
+      const conflict = database.db
+        .prepare('SELECT id FROM users WHERE username = ? AND id != ?')
+        .get(requestedUsername, existing.id);
+      if (conflict) {
+        logger.warn('auth', `用户名 ${requestedUsername} 已被其他账号占用，保留原本地管理员用户名: ${existing.username}`);
+      } else {
+        nextUsername = requestedUsername;
+      }
+    }
+
+    database.db
+      .prepare("UPDATE users SET username = ?, password_hash = ?, is_admin = 1, updated_at = datetime('now') WHERE id = ?")
+      .run(nextUsername, hash, existing.id);
+    database.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(existing.id);
+
+    logger.info(
+      'auth',
+      `已通过环境变量重置本地管理员密码，当前用户名: ${nextUsername}（登录成功后请尽快从 docker-compose.yml 移除 RESET_LOCAL_ADMIN_PASSWORD）`,
+    );
+    return { action: 'reset', username: nextUsername };
+  }
+
+  // Recreate local admin if it was previously deleted
+  let candidate = requestedUsername || 'admin';
+  if (database.db.prepare('SELECT id FROM users WHERE username = ?').get(candidate)) {
+    candidate = 'local_admin';
+    let suffix = 1;
+    while (database.db.prepare('SELECT id FROM users WHERE username = ?').get(candidate)) {
+      candidate = `local_admin_${suffix++}`;
+    }
+  }
+
+  database.db
+    .prepare(`
+      INSERT INTO users (username, display_name, password_hash, auth_provider, is_admin, sync_interval_minutes)
+      VALUES (?, ?, ?, 'local', 1, ?)
+    `)
+    .run(candidate, candidate, hash, config.defaultSyncIntervalMinutes);
+
+  logger.info(
+    'auth',
+    `检测到本地管理员不存在，已通过环境变量重新创建本地管理员，用户名: ${candidate}（登录成功后请尽快从 docker-compose.yml 移除 RESET_LOCAL_ADMIN_PASSWORD）`,
+  );
+  return { action: 'recreated', username: candidate };
 }
 
 export function registerInitialAdmin(
@@ -483,13 +566,26 @@ export interface AuthedRequest extends Request {
   user?: UserRow;
 }
 
-export function attachAuthMiddleware(database: AppDatabase) {
-  return (req: AuthedRequest, _res: Response, next: NextFunction): void => {
+export function attachAuthMiddleware(database: AppDatabase, config: AppConfig) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
     const token = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    const user = getUserFromSessionToken(database, token);
-    if (user) {
-      req.user = user;
+    if (!token) {
+      next();
+      return;
     }
+    const user = getUserFromSessionToken(database, token);
+    if (!user) {
+      clearSessionCookie(res, config);
+      next();
+      return;
+    }
+    if (user.auth_provider === 'local' && !config.allowLocalAuthEnv) {
+      deleteSession(database, token);
+      clearSessionCookie(res, config);
+      next();
+      return;
+    }
+    req.user = user;
     next();
   };
 }

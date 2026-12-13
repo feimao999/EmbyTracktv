@@ -1,6 +1,7 @@
 import { ReactNode } from 'react';
-import { BarChart3, Clock, ExternalLink, Film, Home, RefreshCw, Settings } from 'lucide-react';
+import { BarChart3, Clock, ExternalLink, Home, RefreshCw, Settings } from 'lucide-react';
 import { UserProfile } from '../api';
+import { BrandLogo } from './BrandLogo';
 
 export type NavTab = 'home' | 'history' | 'stats' | 'settings';
 
@@ -44,9 +45,7 @@ export function Layout({
               onSelectTab('home');
             }}
           >
-            <span className="brand-mark" aria-hidden="true">
-              <Film size={16} />
-            </span>
+            <BrandLogo size={30} />
             <span>EmbyTracktv</span>
           </a>
 

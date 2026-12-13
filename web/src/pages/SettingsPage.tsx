@@ -815,7 +815,7 @@ export function SettingsPage({
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
                       {isLocal ? (
                         <span className="muted" style={{ fontSize: '0.8rem' }}>
-                          {adminSettings.localAuthEnabled ? '初始管理员（不可撤销）' : '登录已禁用（不可撤销）'}
+                          {adminSettings.localAuthEnabled ? '初始管理员（不可撤销/删除）' : '登录已禁用（不可撤销/删除）'}
                         </span>
                       ) : (
                         <button
@@ -827,7 +827,7 @@ export function SettingsPage({
                         </button>
                       )}
 
-                      {!isSelf && (
+                      {!isSelf && !isLocal && (
                         <button
                           type="button"
                           className="btn btn-sm btn-danger"

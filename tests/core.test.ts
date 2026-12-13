@@ -7,6 +7,7 @@ import http from 'node:http';
 import { AppDatabase } from '../server/db.js';
 import { AppConfig } from '../server/config.js';
 import { createApp } from '../server/index.js';
+import { createSession, SESSION_COOKIE_NAME } from '../server/auth.js';
 import { encryptSecret, decryptSecret, hashPassword, verifyPassword } from '../server/crypto.js';
 
 function createTempDir(): string {
@@ -310,7 +311,7 @@ test('end-to-end v1.3: 10m default sync, no history import, server edit, user de
     // 1. Health & version check
     const health = await admin.request('/api/health');
     assert.equal(health.status, 200);
-    assert.equal(health.json.version, '1.4.2');
+    assert.equal(health.json.version, '1.5.0');
 
     // 2. Register local admin
     const reg = await admin.request('/api/auth/register', {
@@ -444,6 +445,141 @@ test('end-to-end v1.3: 10m default sync, no history import, server edit, user de
   } finally {
     appServer.close();
     mockEmby1.server.close();
+    database.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.5 security: local admin cannot be deleted, restart clears sessions, env reset & recreate work', async () => {
+  const tempDir = createTempDir();
+  const posterDir = path.join(tempDir, 'posters');
+  fs.mkdirSync(posterDir, { recursive: true });
+
+  const baseConfig: AppConfig = {
+    port: 0,
+    host: '127.0.0.1',
+    dataDir: tempDir,
+    dbPath: path.join(tempDir, 'sec.db'),
+    posterDir,
+    publicUrl: 'https://watch.example.com',
+    appSecret: 'unit-test-secret-value-at-least-32-chars',
+    cookieSecure: false,
+    defaultSyncIntervalMinutes: 10,
+    allowLocalAuthEnv: true,
+    tmdbApiKeyEnv: '',
+    envOidcDefaults: {},
+  };
+
+  const database = new AppDatabase(baseConfig.dbPath);
+
+  // Boot 1: register local admin, promote an OIDC admin, verify OIDC admin cannot delete local admin
+  const app1 = createApp(database, baseConfig);
+  const srv1 = await startServer(app1);
+  let savedLocalCookie = '';
+  try {
+    const localClient = new CookieJarClient(srv1.baseUrl);
+    const reg = await localClient.request('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'admin', password: 'oldpassword' }),
+    });
+    assert.equal(reg.status, 201);
+    const localId = reg.json.user.id;
+
+    // Insert an OIDC admin and give them a session
+    const ins = database.db
+      .prepare(`
+        INSERT INTO users (username, display_name, auth_provider, provider_subject, is_admin, sync_interval_minutes)
+        VALUES ('oidcadmin', 'OIDC Admin', 'authentik', 'sub-oidc-admin', 1, 10)
+      `)
+      .run();
+    const oidcAdminId = Number(ins.lastInsertRowid);
+    const oidcSession = createSession(database, oidcAdminId);
+
+    const delLocalRes = await fetch(`${srv1.baseUrl}/api/auth/admin/users/${localId}`, {
+      method: 'DELETE',
+      headers: { Cookie: `${SESSION_COOKIE_NAME}=${oidcSession.token}` },
+    });
+    assert.equal(delLocalRes.status, 400);
+    const delLocalJson = (await delLocalRes.json()) as { error: string };
+    assert.match(delLocalJson.error, /本地管理员账号不可删除/);
+
+    // Verify local client is currently logged in and capture a fresh token to test restart wipe
+    const me1 = await localClient.request('/api/auth/me');
+    assert.equal(me1.status, 200);
+    const extraLocalSess = createSession(database, localId);
+    savedLocalCookie = `${SESSION_COOKIE_NAME}=${extraLocalSess.token}`;
+  } finally {
+    srv1.server.close();
+  }
+
+  // Boot 2 (simulated Docker restart with ALLOW_LOCAL_AUTH=false): all sessions wiped + local auth rejected
+  const app2 = createApp(database, { ...baseConfig, allowLocalAuthEnv: false });
+  const srv2 = await startServer(app2);
+  try {
+    const meAfterRestart = await fetch(`${srv2.baseUrl}/api/auth/me`, {
+      headers: { Cookie: savedLocalCookie },
+    });
+    assert.equal(meAfterRestart.status, 401);
+    assert.equal(meAfterRestart.headers.get('cache-control'), 'no-store');
+
+    // Even if a local session were manually inserted while ALLOW_LOCAL_AUTH=false, middleware rejects it
+    const localRow = database.db
+      .prepare("SELECT id FROM users WHERE auth_provider = 'local'")
+      .get() as { id: number };
+    const sneak = createSession(database, localRow.id);
+    const meSneak = await fetch(`${srv2.baseUrl}/api/auth/me`, {
+      headers: { Cookie: `${SESSION_COOKIE_NAME}=${sneak.token}` },
+    });
+    assert.equal(meSneak.status, 401);
+  } finally {
+    srv2.server.close();
+  }
+
+  // Boot 3 (env password reset on existing local admin)
+  const app3 = createApp(database, {
+    ...baseConfig,
+    allowLocalAuthEnv: true,
+    resetLocalAdminPassword: 'newpassword123',
+    resetLocalAdminUsername: 'rootadmin',
+  });
+  const srv3 = await startServer(app3);
+  try {
+    const c = new CookieJarClient(srv3.baseUrl);
+    const oldLogin = await c.request('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'admin', password: 'oldpassword' }),
+    });
+    assert.equal(oldLogin.status, 401);
+
+    const newLogin = await c.request('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'rootadmin', password: 'newpassword123' }),
+    });
+    assert.equal(newLogin.status, 200);
+    assert.equal(newLogin.json.user.isAdmin, true);
+  } finally {
+    srv3.server.close();
+  }
+
+  // Boot 4 (simulate legacy DB where local admin was previously deleted -> env reset recreates it!)
+  database.db.prepare("DELETE FROM users WHERE auth_provider = 'local'").run();
+  const app4 = createApp(database, {
+    ...baseConfig,
+    allowLocalAuthEnv: true,
+    resetLocalAdminPassword: 'recoveredpass',
+  });
+  const srv4 = await startServer(app4);
+  try {
+    const c = new CookieJarClient(srv4.baseUrl);
+    const loginRecovered = await c.request('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'admin', password: 'recoveredpass' }),
+    });
+    assert.equal(loginRecovered.status, 200);
+    assert.equal(loginRecovered.json.user.authProvider, 'local');
+    assert.equal(loginRecovered.json.user.isAdmin, true);
+  } finally {
+    srv4.server.close();
     database.close();
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

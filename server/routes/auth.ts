@@ -290,6 +290,11 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
       return;
     }
 
+    if (target.auth_provider === 'local') {
+      res.status(400).json({ error: '本地管理员账号不可删除' });
+      return;
+    }
+
     if (target.is_admin === 1) {
       const adminCount = (
         database.db.prepare('SELECT COUNT(*) as cnt FROM users WHERE is_admin = 1').get() as {

@@ -1,6 +1,7 @@
 import { FormEvent, useState } from 'react';
-import { Eye, EyeOff, Film, KeyRound, ShieldCheck } from 'lucide-react';
+import { Eye, EyeOff, KeyRound, ShieldCheck } from 'lucide-react';
 import { api, AuthProvidersInfo, UserProfile } from '../api';
+import { BrandLogo } from '../components/BrandLogo';
 
 interface LoginPageProps {
   providers: AuthProvidersInfo;
@@ -37,9 +38,7 @@ export function LoginPage({ providers, initialError, onAuthenticated }: LoginPag
     <div className="auth-page">
       <div className="auth-card">
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', marginBlockEnd: '0.4rem' }}>
-          <span className="brand-mark" aria-hidden="true">
-            <Film size={16} />
-          </span>
+          <BrandLogo size={36} />
           <h1 style={{ margin: 0, fontSize: '1.35rem' }}>EmbyTracktv</h1>
         </div>
         <p className="muted" style={{ margin: '0 0 1.2rem' }}>

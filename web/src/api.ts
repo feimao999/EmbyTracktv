@@ -262,8 +262,15 @@ export function formatDateTime(iso: string | null): string {
   }
 }
 
+let onUnauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorizedHandler = handler;
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    cache: 'no-store',
     ...init,
     headers: {
       ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
@@ -271,6 +278,9 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     },
   });
   if (!res.ok) {
+    if (res.status === 401 && url !== '/api/auth/login' && url !== '/api/auth/me') {
+      onUnauthorizedHandler?.();
+    }
     let msg = `请求失败 (${res.status})`;
     try {
       const data = (await res.json()) as { error?: string };

@@ -24,6 +24,8 @@ export interface AppConfig {
   cookieSecure: boolean;
   defaultSyncIntervalMinutes: number;
   allowLocalAuthEnv: boolean;
+  resetLocalAdminPassword?: string;
+  resetLocalAdminUsername?: string;
   tmdbApiKeyEnv: string;
   envOidcDefaults: {
     authentik?: Omit<OidcProviderConfig, 'id'>;
@@ -100,6 +102,8 @@ export function loadConfig(): AppConfig {
     cookieSecure,
     defaultSyncIntervalMinutes: Math.max(1, Number(process.env.SYNC_INTERVAL_MINUTES || 10)),
     allowLocalAuthEnv: parseBool(process.env.ALLOW_LOCAL_AUTH, true),
+    resetLocalAdminPassword: (process.env.RESET_LOCAL_ADMIN_PASSWORD || '').trim() || undefined,
+    resetLocalAdminUsername: (process.env.RESET_LOCAL_ADMIN_USERNAME || '').trim() || undefined,
     tmdbApiKeyEnv: (process.env.TMDB_API_KEY || '').trim(),
     envOidcDefaults,
   };

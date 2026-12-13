@@ -4,7 +4,13 @@ import express from 'express';
 import cookieParser from 'cookie-parser';
 import { loadConfig, AppConfig } from './config.js';
 import { AppDatabase } from './db.js';
-import { attachAuthMiddleware, getActiveOidcProviders, getGlobalSyncIntervalMinutes } from './auth.js';
+import {
+  applyLocalAdminResetFromEnv,
+  attachAuthMiddleware,
+  clearAllSessions,
+  getActiveOidcProviders,
+  getGlobalSyncIntervalMinutes,
+} from './auth.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createServersRouter } from './routes/servers.js';
 import { createDashboardRouter } from './routes/dashboard.js';
@@ -15,9 +21,9 @@ function readAppVersion(): string {
   try {
     const pkgPath = path.resolve(process.cwd(), 'package.json');
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
-    return pkg.version || '1.4.2';
+    return pkg.version || '1.5.0';
   } catch {
-    return '1.4.2';
+    return '1.5.0';
   }
 }
 
@@ -25,10 +31,25 @@ export function createApp(database: AppDatabase, config: AppConfig) {
   const app = express();
   const appVersion = readAppVersion();
 
+  // Clear all previous sessions on every container/process start so clients must re-login after restart
+  const clearedSessions = clearAllSessions(database);
+  if (clearedSessions > 0) {
+    logger.info('auth', `服务已重启，已清空 ${clearedSessions} 条历史登录会话，所有浏览器需重新登录`);
+  }
+
+  // Apply optional env-based local admin password reset / recovery on startup
+  applyLocalAdminResetFromEnv(database, config);
+
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
   app.use(cookieParser());
-  app.use(attachAuthMiddleware(database));
+  app.use('/api', (req, res, next) => {
+    if (!req.path.startsWith('/image/')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+    next();
+  });
+  app.use(attachAuthMiddleware(database, config));
 
   // Request logging for errors & slow calls (helps Dockge troubleshooting without noise)
   app.use((req, res, next) => {

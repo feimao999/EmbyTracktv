@@ -4,6 +4,7 @@ import {
   api,
   AuthProvidersInfo,
   DashboardData,
+  setUnauthorizedHandler,
   UserProfile,
 } from './api';
 import { Layout, NavTab } from './components/Layout';
@@ -33,7 +34,7 @@ export function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [adminSettings, setAdminSettings] = useState<AdminSettings | undefined>();
   const [providers, setProviders] = useState<AuthProvidersInfo | null>(null);
-  const [version, setVersion] = useState('1.4.2');
+  const [version, setVersion] = useState('1.5.0');
   const [repoUrl, setRepoUrl] = useState('https://github.com/feimao999/EmbyTracktv');
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -93,6 +94,16 @@ export function App() {
         setSyncing(false);
       }
     }, 1200);
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setUser(null);
+      setAdminSettings(undefined);
+      setDashboard(null);
+      void api.getProviders().then(setProviders).catch(() => undefined);
+    });
+    return () => setUnauthorizedHandler(null);
   }, []);
 
   useEffect(() => {

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="web/public/favicon.svg" alt="EmbyTracktv Logo" width="72" height="72" />
+</p>
+
 # EmbyTracktv · 轻量自托管 Emby 多服观影仪表盘
 
 [![Build and Push Docker Image](https://github.com/feimao999/EmbyTracktv/actions/workflows/docker.yml/badge.svg)](https://github.com/feimao999/EmbyTracktv/actions/workflows/docker.yml)
@@ -15,7 +19,7 @@
 - **后台可视化配置 Authentik / Google OIDC & 角色权限**：
   - 全新部署仅允许创建 1 个本地管理员兜底账号，之后不再开放本地注册；
   - 管理员可在网页后台随时配置 **Authentik** 与 **Google** 登录及独立的「允许新用户注册」开关、调整全站轮询间隔（默认 10 分钟）、授权管理员或彻底删除用户及其全部记录；
-  - 本地管理员登录开关仅通过 Docker Compose 环境变量 `ALLOW_LOCAL_AUTH` 控制，防止网页误关锁死后台。
+  - 本地管理员登录开关仅通过 Docker Compose 环境变量 `ALLOW_LOCAL_AUTH` 控制，本地管理员不可撤销权限也不可删除；**每次重启容器会自动清空全部历史登录会话**，确保权限变更或禁用本地登录后所有浏览器立即退出并需重新登录。
 - **极简轻量 Docker 部署**：基于 `node:24-alpine` + 内置 SQLite（WAL 模式），无外部数据库容器；所有数据与缓存图片存放在 `./data` 目录。
 
 ---
@@ -138,5 +142,27 @@ docker compose pull && docker compose up -d
    ```yaml
    - ALLOW_LOCAL_AUTH=false
    ```
-   重新 `docker compose up -d` 后，登录页将不再显示本地账号密码输入框，且在「用户与管理员权限管理」中本地管理员一行会显示 **`已禁用`** 状态标识。
+   重新 `docker compose up -d` 后，系统会清空全部历史登录会话，登录页将不再显示本地账号密码输入框，且在「用户与管理员权限管理」中本地管理员一行会显示 **`已禁用`** 状态标识。
    > 日后若 OIDC 临时故障需要应急登录，只需改回 `ALLOW_LOCAL_AUTH=true` 重启容器即可恢复。
+
+---
+
+### 四、忘记本地管理员账号 / 密码（或误删后恢复）
+
+如果忘记了本地管理员的用户名或密码（或者在旧版本中误删了本地管理员），只需通过 Dockge / `docker-compose.yml` 临时加入环境变量即可一键重置，无需清空 `./data` 数据：
+
+1. 编辑 `docker-compose.yml`，确保 `ALLOW_LOCAL_AUTH=true`，并临时增加重置环境变量：
+   ```yaml
+   environment:
+     - ALLOW_LOCAL_AUTH=true
+     # 临时设置：至少 6 位，容器启动时会自动重置本地管理员密码（若本地管理员不存在则自动重建）
+     - RESET_LOCAL_ADMIN_PASSWORD=你的新密码
+     # 可选：同时指定/修改本地管理员用户名（不填则保持原用户名，重建时默认为 admin）
+     # - RESET_LOCAL_ADMIN_USERNAME=admin
+   ```
+2. 保存并重启容器（`docker compose up -d`）。
+3. 查看容器日志，会明确打印重置结果以及当前本地管理员用户名，例如：
+   ```text
+   [INFO] [auth] 已通过环境变量重置本地管理员密码，当前用户名: admin（登录成功后请尽快从 docker-compose.yml 移除 RESET_LOCAL_ADMIN_PASSWORD）
+   ```
+4. 使用该用户名和新密码登录成功后，**请立即从 `docker-compose.yml` 中删除 `RESET_LOCAL_ADMIN_PASSWORD`（以及 `RESET_LOCAL_ADMIN_USERNAME`）并保存重启**，避免每次启动都重复重置。
