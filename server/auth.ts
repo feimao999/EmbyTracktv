@@ -1,6 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
 import { AppConfig, OidcProviderConfig } from './config.js';
-import { AppDatabase, UserRow } from './db.js';
+import { AppDatabase, UserIdentityRow, UserRow } from './db.js';
 import { logger } from './logger.js';
 import {
   decryptSecret,
@@ -34,9 +34,26 @@ interface OidcDiscoveryDoc {
 
 interface PendingOidcState {
   providerId: string;
+  mode: 'login' | 'link';
+  linkUserId?: number;
   codeVerifier: string;
   nonce: string;
   createdAt: number;
+}
+
+export interface OidcUserProfile {
+  sub: string;
+  email: string | null;
+  emailVerified: boolean;
+  preferredUsername: string;
+  displayName: string;
+  avatarUrl: string | null;
+}
+
+export interface CompletedOidcResult {
+  user: UserRow;
+  mode: 'login' | 'link';
+  mergedByEmail?: boolean;
 }
 
 const discoveryCache = new Map<string, { doc: OidcDiscoveryDoc; fetchedAt: number }>();
@@ -402,9 +419,74 @@ export function getOidcCallbackUrl(config: AppConfig, providerId: string): strin
   return `${config.publicUrl}/api/auth/oidc/${providerId}/callback`;
 }
 
+export function getUserIdentities(database: AppDatabase, userId: number): UserIdentityRow[] {
+  return database.db
+    .prepare('SELECT * FROM user_identities WHERE user_id = ? ORDER BY id ASC')
+    .all(userId) as unknown as UserIdentityRow[];
+}
+
+export function unlinkUserIdentity(
+  database: AppDatabase,
+  userId: number,
+  provider: string,
+): UserRow {
+  const user = database.db
+    .prepare('SELECT * FROM users WHERE id = ?')
+    .get(userId) as unknown as UserRow | undefined;
+  if (!user) {
+    throw new Error('用户不存在');
+  }
+  if (user.auth_provider === 'local') {
+    throw new Error('本地管理员账号不支持解绑操作');
+  }
+
+  const identities = getUserIdentities(database, userId);
+  const target = identities.find((item) => item.provider === provider);
+  if (!target) {
+    throw new Error('当前账号未绑定该登录方式');
+  }
+  if (identities.length <= 1) {
+    throw new Error('至少需要保留一种登录方式，无法解绑');
+  }
+
+  const remaining = identities.filter((item) => item.provider !== provider);
+  database.db.exec('BEGIN');
+  try {
+    database.db
+      .prepare('DELETE FROM user_identities WHERE user_id = ? AND provider = ?')
+      .run(userId, provider);
+
+    if (user.auth_provider === provider && remaining.length > 0) {
+      const nextPrimary = remaining[0];
+      database.db
+        .prepare(`
+          UPDATE users
+          SET auth_provider = ?,
+              provider_subject = ?,
+              updated_at = datetime('now')
+          WHERE id = ?
+        `)
+        .run(nextPrimary.provider, nextPrimary.provider_subject, userId);
+    }
+    database.db.exec('COMMIT');
+  } catch (err) {
+    database.db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return database.db
+    .prepare('SELECT * FROM users WHERE id = ?')
+    .get(userId) as unknown as UserRow;
+}
+
+export function peekOidcStateMode(state: string): 'login' | 'link' {
+  return pendingOidcStates.get(state)?.mode ?? 'login';
+}
+
 export async function startOidcFlow(
   config: AppConfig,
   provider: OidcProviderConfig,
+  options?: { mode?: 'login' | 'link'; linkUserId?: number },
 ): Promise<string> {
   const now = Date.now();
   for (const [k, v] of pendingOidcStates.entries()) {
@@ -419,6 +501,8 @@ export async function startOidcFlow(
 
   pendingOidcStates.set(state, {
     providerId: provider.id,
+    mode: options?.mode ?? 'login',
+    linkUserId: options?.linkUserId,
     codeVerifier,
     nonce,
     createdAt: now,
@@ -445,18 +529,287 @@ function decodeJwtPayload(jwt: string): Record<string, unknown> {
   return JSON.parse(json) as Record<string, unknown>;
 }
 
+function isEmailTrustedForMerge(providerId: string, claims: Record<string, unknown>): boolean {
+  const raw = claims.email_verified;
+  if (raw === false || raw === 'false' || raw === 0) return false;
+  if (providerId === 'google') {
+    return raw === true || raw === 'true';
+  }
+  // Authentik is a self-hosted private IdP; allow when email_verified is true or omitted, block explicit false
+  return true;
+}
+
+export function resolveOidcLoginUser(
+  database: AppDatabase,
+  config: AppConfig,
+  provider: OidcProviderConfig,
+  profile: OidcUserProfile,
+): { user: UserRow; mergedByEmail: boolean } {
+  const email = profile.email ? profile.email.trim().toLowerCase() : null;
+  const preferredUsername = (
+    profile.preferredUsername ||
+    (email ? email.split('@')[0] : '') ||
+    `${provider.id}_${profile.sub.slice(0, 8)}`
+  )
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '_');
+  const displayName = (profile.displayName || preferredUsername || 'User').trim();
+
+  // 1. Existing identity in user_identities
+  const identity = database.db
+    .prepare('SELECT * FROM user_identities WHERE provider = ? AND provider_subject = ?')
+    .get(provider.id, profile.sub) as unknown as UserIdentityRow | undefined;
+
+  if (identity) {
+    database.db
+      .prepare(`
+        UPDATE user_identities
+        SET email = COALESCE(?, email),
+            display_name = ?
+        WHERE id = ?
+      `)
+      .run(email, displayName, identity.id);
+
+    database.db
+      .prepare(`
+        UPDATE users
+        SET email = COALESCE(email, ?),
+            avatar_url = COALESCE(?, avatar_url),
+            updated_at = datetime('now')
+        WHERE id = ?
+      `)
+      .run(email, profile.avatarUrl, identity.user_id);
+
+    const existingUser = database.db
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .get(identity.user_id) as unknown as UserRow | undefined;
+    if (existingUser) {
+      return { user: existingUser, mergedByEmail: false };
+    }
+  }
+
+  // 1b. Legacy fallback: users table direct match (backfill into user_identities)
+  const byLegacySub = database.db
+    .prepare('SELECT * FROM users WHERE auth_provider = ? AND provider_subject = ?')
+    .get(provider.id, profile.sub) as unknown as UserRow | undefined;
+
+  if (byLegacySub) {
+    database.db
+      .prepare(`
+        INSERT OR IGNORE INTO user_identities (user_id, provider, provider_subject, email, display_name)
+        VALUES (?, ?, ?, ?, ?)
+      `)
+      .run(byLegacySub.id, provider.id, profile.sub, email, displayName);
+
+    database.db
+      .prepare(`
+        UPDATE users
+        SET email = COALESCE(email, ?),
+            avatar_url = COALESCE(?, avatar_url),
+            updated_at = datetime('now')
+        WHERE id = ?
+      `)
+      .run(email, profile.avatarUrl, byLegacySub.id);
+
+    const refreshed = database.db
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .get(byLegacySub.id) as unknown as UserRow;
+    return { user: refreshed, mergedByEmail: false };
+  }
+
+  // 2. Auto-merge by verified email across non-local OIDC accounts (Authentik <-> Google)
+  if (email && profile.emailVerified) {
+    const emailMatch = database.db
+      .prepare(`
+        SELECT u.*
+        FROM users u
+        LEFT JOIN user_identities ui ON ui.user_id = u.id
+        WHERE u.auth_provider != 'local'
+          AND (lower(u.email) = ? OR lower(ui.email) = ?)
+        ORDER BY u.id ASC
+        LIMIT 1
+      `)
+      .get(email, email) as unknown as UserRow | undefined;
+
+    if (emailMatch) {
+      const sameProvider = database.db
+        .prepare('SELECT * FROM user_identities WHERE user_id = ? AND provider = ?')
+        .get(emailMatch.id, provider.id) as unknown as UserIdentityRow | undefined;
+
+      if (sameProvider && sameProvider.provider_subject !== profile.sub) {
+        throw new Error(
+          `该邮箱对应的账号已绑定其他 ${provider.name} 账号，请使用原有方式登录后在设置中管理绑定`,
+        );
+      }
+
+      if (!sameProvider) {
+        database.db
+          .prepare(`
+            INSERT INTO user_identities (user_id, provider, provider_subject, email, display_name)
+            VALUES (?, ?, ?, ?, ?)
+          `)
+          .run(emailMatch.id, provider.id, profile.sub, email, displayName);
+      }
+
+      database.db
+        .prepare(`
+          UPDATE users
+          SET email = COALESCE(email, ?),
+              avatar_url = COALESCE(avatar_url, ?),
+              updated_at = datetime('now')
+          WHERE id = ?
+        `)
+        .run(email, profile.avatarUrl, emailMatch.id);
+
+      logger.info('oidc', `${provider.id} 登录通过同邮箱 (${email}) 自动合并到已有账号: ${emailMatch.username}`);
+      const refreshed = database.db
+        .prepare('SELECT * FROM users WHERE id = ?')
+        .get(emailMatch.id) as unknown as UserRow;
+      return { user: refreshed, mergedByEmail: true };
+    }
+  }
+
+  // 3. Check whether new user registration is allowed for this OIDC provider
+  const isFirst = getUserCount(database) === 0;
+  if (!isFirst && !provider.allowRegister) {
+    throw new Error(`管理员已禁止通过 ${provider.name} 注册新账号`);
+  }
+
+  let candidate = preferredUsername.slice(0, 28) || 'user';
+  let suffix = 1;
+  while (database.db.prepare('SELECT id FROM users WHERE username = ?').get(candidate)) {
+    candidate = `${preferredUsername.slice(0, 22)}_${suffix++}`;
+  }
+
+  database.db.exec('BEGIN');
+  let newUserId: number;
+  try {
+    const inserted = database.db
+      .prepare(`
+        INSERT INTO users (
+          username, email, display_name, avatar_url, auth_provider, provider_subject,
+          is_admin, sync_interval_minutes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        candidate,
+        email,
+        displayName,
+        profile.avatarUrl,
+        provider.id,
+        profile.sub,
+        isFirst ? 1 : 0,
+        config.defaultSyncIntervalMinutes,
+      );
+    newUserId = Number(inserted.lastInsertRowid);
+
+    database.db
+      .prepare(`
+        INSERT INTO user_identities (user_id, provider, provider_subject, email, display_name)
+        VALUES (?, ?, ?, ?, ?)
+      `)
+      .run(newUserId, provider.id, profile.sub, email, displayName);
+
+    database.db.exec('COMMIT');
+  } catch (err) {
+    database.db.exec('ROLLBACK');
+    throw err;
+  }
+
+  const created = database.db
+    .prepare('SELECT * FROM users WHERE id = ?')
+    .get(newUserId) as unknown as UserRow;
+  return { user: created, mergedByEmail: false };
+}
+
+export function linkOidcIdentityToUser(
+  database: AppDatabase,
+  targetUserId: number,
+  provider: OidcProviderConfig,
+  profile: OidcUserProfile,
+): UserRow {
+  const user = database.db
+    .prepare('SELECT * FROM users WHERE id = ?')
+    .get(targetUserId) as unknown as UserRow | undefined;
+  if (!user) {
+    throw new Error('目标用户不存在');
+  }
+  if (user.auth_provider === 'local') {
+    throw new Error('本地管理员兜底账号不支持绑定第三方 OIDC');
+  }
+
+  const email = profile.email ? profile.email.trim().toLowerCase() : null;
+  const displayName = (profile.displayName || profile.preferredUsername || email || provider.name).trim();
+
+  const existingBySub = database.db
+    .prepare('SELECT * FROM user_identities WHERE provider = ? AND provider_subject = ?')
+    .get(provider.id, profile.sub) as unknown as UserIdentityRow | undefined;
+
+  if (existingBySub) {
+    if (existingBySub.user_id !== targetUserId) {
+      throw new Error(`该 ${provider.name} 账号已绑定到其他用户，无法重复绑定`);
+    }
+    database.db
+      .prepare('UPDATE user_identities SET email = COALESCE(?, email), display_name = ? WHERE id = ?')
+      .run(email, displayName, existingBySub.id);
+    return database.db
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .get(targetUserId) as unknown as UserRow;
+  }
+
+  const existingProviderForUser = database.db
+    .prepare('SELECT * FROM user_identities WHERE user_id = ? AND provider = ?')
+    .get(targetUserId, provider.id) as unknown as UserIdentityRow | undefined;
+
+  if (existingProviderForUser) {
+    throw new Error(`当前账号已绑定其他 ${provider.name} 账号，请先解绑后再更换`);
+  }
+
+  database.db.exec('BEGIN');
+  try {
+    database.db
+      .prepare(`
+        INSERT INTO user_identities (user_id, provider, provider_subject, email, display_name)
+        VALUES (?, ?, ?, ?, ?)
+      `)
+      .run(targetUserId, provider.id, profile.sub, email, displayName);
+
+    if (!user.email && email) {
+      database.db
+        .prepare("UPDATE users SET email = ?, updated_at = datetime('now') WHERE id = ?")
+        .run(email, targetUserId);
+    }
+    database.db.exec('COMMIT');
+  } catch (err) {
+    database.db.exec('ROLLBACK');
+    throw err;
+  }
+
+  logger.info('oidc', `用户 ${user.username} 已手动绑定 ${provider.name} 登录方式`);
+  return database.db
+    .prepare('SELECT * FROM users WHERE id = ?')
+    .get(targetUserId) as unknown as UserRow;
+}
+
 export async function completeOidcFlow(
   database: AppDatabase,
   config: AppConfig,
   provider: OidcProviderConfig,
   code: string,
   state: string,
-): Promise<UserRow> {
+  currentSessionUserId?: number,
+): Promise<CompletedOidcResult> {
   const pending = pendingOidcStates.get(state);
   if (!pending || pending.providerId !== provider.id) {
-    throw new Error('登录状态无效或已过期，请重新登录');
+    throw new Error('登录状态无效或已过期，请重新发起');
   }
   pendingOidcStates.delete(state);
+
+  if (pending.mode === 'link') {
+    if (!currentSessionUserId || currentSessionUserId !== pending.linkUserId) {
+      throw new Error('当前登录会话已变更或失效，请重新发起账号绑定');
+    }
+  }
 
   const doc = await fetchOidcDiscovery(provider);
   const body = new URLSearchParams({
@@ -521,60 +874,22 @@ export async function completeOidcFlow(
   const displayName = String(claims.name || claims.preferred_username || email || preferredUsername).trim();
   const avatarUrl = claims.picture ? String(claims.picture) : null;
 
-  // 1. Existing user by provider + subject
-  const bySub = database.db
-    .prepare('SELECT * FROM users WHERE auth_provider = ? AND provider_subject = ?')
-    .get(provider.id, sub) as unknown as UserRow | undefined;
+  const profile: OidcUserProfile = {
+    sub,
+    email,
+    emailVerified: isEmailTrustedForMerge(provider.id, claims),
+    preferredUsername,
+    displayName,
+    avatarUrl,
+  };
 
-  if (bySub) {
-    database.db
-      .prepare(`
-        UPDATE users
-        SET email = COALESCE(?, email),
-            display_name = ?,
-            avatar_url = COALESCE(?, avatar_url),
-            updated_at = datetime('now')
-        WHERE id = ?
-      `)
-      .run(email, displayName, avatarUrl, bySub.id);
-    return database.db
-      .prepare('SELECT * FROM users WHERE id = ?')
-      .get(bySub.id) as unknown as UserRow;
+  if (pending.mode === 'link') {
+    const linkedUser = linkOidcIdentityToUser(database, pending.linkUserId!, provider, profile);
+    return { user: linkedUser, mode: 'link' };
   }
 
-  // 2. Check whether new user registration is allowed for this OIDC provider
-  const isFirst = getUserCount(database) === 0;
-  if (!isFirst && !provider.allowRegister) {
-    throw new Error(`管理员已禁止通过 ${provider.name} 注册新账号`);
-  }
-
-  let candidate = preferredUsername.slice(0, 28) || 'user';
-  let suffix = 1;
-  while (database.db.prepare('SELECT id FROM users WHERE username = ?').get(candidate)) {
-    candidate = `${preferredUsername.slice(0, 22)}_${suffix++}`;
-  }
-
-  const inserted = database.db
-    .prepare(`
-      INSERT INTO users (
-        username, email, display_name, avatar_url, auth_provider, provider_subject,
-        is_admin, sync_interval_minutes
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `)
-    .run(
-      candidate,
-      email,
-      displayName,
-      avatarUrl,
-      provider.id,
-      sub,
-      isFirst ? 1 : 0,
-      config.defaultSyncIntervalMinutes,
-    );
-
-  return database.db
-    .prepare('SELECT * FROM users WHERE id = ?')
-    .get(Number(inserted.lastInsertRowid)) as unknown as UserRow;
+  const { user, mergedByEmail } = resolveOidcLoginUser(database, config, provider, profile);
+  return { user, mode: 'login', mergedByEmail };
 }
 
 export interface AuthedRequest extends Request {

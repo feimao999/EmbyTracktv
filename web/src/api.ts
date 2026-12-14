@@ -1,3 +1,16 @@
+export interface UserIdentityInfo {
+  provider: string;
+  email: string | null;
+  displayName: string | null;
+  createdAt: string;
+}
+
+export interface AvailableOidcProvider {
+  id: 'authentik' | 'google';
+  name: string;
+  enabled: boolean;
+}
+
 export interface UserProfile {
   id: number;
   username: string;
@@ -7,6 +20,7 @@ export interface UserProfile {
   authProvider: string;
   isAdmin: boolean;
   createdAt?: string;
+  identities?: UserIdentityInfo[];
 }
 
 export interface AdminOidcAuthentik {
@@ -296,9 +310,13 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getProviders: () => apiFetch<AuthProvidersInfo>('/api/auth/providers'),
   getMe: () =>
-    apiFetch<{ version: string; repoUrl: string; user: UserProfile; adminSettings?: AdminSettings }>(
-      '/api/auth/me',
-    ),
+    apiFetch<{
+      version: string;
+      repoUrl: string;
+      user: UserProfile;
+      availableOidcProviders?: AvailableOidcProvider[];
+      adminSettings?: AdminSettings;
+    }>('/api/auth/me'),
   login: (username: string, password: string) =>
     apiFetch<{ user: UserProfile }>('/api/auth/login', {
       method: 'POST',
@@ -314,6 +332,10 @@ export const api = {
     apiFetch<{ user: UserProfile }>('/api/auth/preferences', {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+  unlinkIdentity: (provider: 'authentik' | 'google') =>
+    apiFetch<{ user: UserProfile }>(`/api/auth/identities/${provider}`, {
+      method: 'DELETE',
     }),
   updateAdminSettings: (payload: {
     syncIntervalMinutes?: number;

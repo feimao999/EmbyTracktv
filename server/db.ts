@@ -16,6 +16,16 @@ export interface UserRow {
   updated_at: string;
 }
 
+export interface UserIdentityRow {
+  id: number;
+  user_id: number;
+  provider: string;
+  provider_subject: string;
+  email: string | null;
+  display_name: string | null;
+  created_at: string;
+}
+
 export interface EmbyServerRow {
   id: number;
   user_id: number;
@@ -117,6 +127,18 @@ export class AppDatabase {
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         expires_at TEXT NOT NULL,
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE TABLE IF NOT EXISTS user_identities (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        provider_subject TEXT NOT NULL,
+        email TEXT,
+        display_name TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(provider, provider_subject),
+        UNIQUE(user_id, provider)
       );
 
       CREATE TABLE IF NOT EXISTS emby_servers (
@@ -235,6 +257,8 @@ export class AppDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+      CREATE INDEX IF NOT EXISTS idx_user_identities_user ON user_identities(user_id);
+      CREATE INDEX IF NOT EXISTS idx_user_identities_email ON user_identities(email);
       CREATE INDEX IF NOT EXISTS idx_servers_user ON emby_servers(user_id);
       CREATE INDEX IF NOT EXISTS idx_libs_server ON emby_libraries(server_id);
       CREATE INDEX IF NOT EXISTS idx_media_series ON media_items(series_canonical_key);
@@ -247,6 +271,16 @@ export class AppDatabase {
     // Backward-compatible upgrades for existing v1.0 / v1.1 SQLite files
     this.ensureColumn('media_items', 'poster_source_json', 'TEXT');
     this.ensureColumn('media_items', 'backdrop_source_json', 'TEXT');
+
+    // Backfill existing Authentik / Google users into user_identities for multi-provider linking
+    this.db.exec(`
+      INSERT OR IGNORE INTO user_identities (user_id, provider, provider_subject, email, display_name)
+      SELECT id, auth_provider, provider_subject, lower(email), display_name
+      FROM users
+      WHERE auth_provider IN ('authentik', 'google')
+        AND provider_subject IS NOT NULL
+        AND provider_subject != '';
+    `);
   }
 
   public getSetting(key: string): string | null {

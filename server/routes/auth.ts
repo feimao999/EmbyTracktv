@@ -13,7 +13,9 @@ import {
   getOidcCallbackUrl,
   getOidcProviderConfig,
   getUserCount,
+  getUserIdentities,
   isLocalAuthEnabled,
+  peekOidcStateMode,
   registerInitialAdmin,
   requireAdmin,
   requireAuth,
@@ -22,10 +24,17 @@ import {
   setGlobalSyncIntervalMinutes,
   setSessionCookie,
   startOidcFlow,
+  unlinkUserIdentity,
 } from '../auth.js';
 import { logger } from '../logger.js';
 
-function serializeUser(user: UserRow) {
+function serializeUser(database: AppDatabase, user: UserRow) {
+  const identities = getUserIdentities(database, user.id).map((row) => ({
+    provider: row.provider,
+    email: row.email,
+    displayName: row.display_name,
+    createdAt: row.created_at,
+  }));
   return {
     id: user.id,
     username: user.username,
@@ -35,6 +44,7 @@ function serializeUser(user: UserRow) {
     authProvider: user.auth_provider,
     isAdmin: user.is_admin === 1,
     createdAt: user.created_at,
+    identities,
   };
 }
 
@@ -92,10 +102,25 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
       res.status(401).json({ error: '未登录' });
       return;
     }
+    const authk = getOidcProviderConfig(database, config, 'authentik');
+    const google = getOidcProviderConfig(database, config, 'google');
+    const availableOidcProviders = [
+      {
+        id: 'authentik' as const,
+        name: authk.name || 'Authentik',
+        enabled: Boolean(authk.enabled && authk.issuer && authk.clientId && authk.clientSecret),
+      },
+      {
+        id: 'google' as const,
+        name: google.name || 'Google',
+        enabled: Boolean(google.enabled && google.clientId && google.clientSecret),
+      },
+    ];
     res.json({
       version: appVersion,
       repoUrl: 'https://github.com/feimao999/EmbyTracktv',
-      user: serializeUser(req.user),
+      user: serializeUser(database, req.user),
+      availableOidcProviders,
       adminSettings: req.user.is_admin ? buildAdminSettingsPayload(database, config) : undefined,
     });
   });
@@ -116,7 +141,7 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
       const { token, expiresAt } = createSession(database, user.id);
       setSessionCookie(req, res, config, token, expiresAt);
       logger.info('auth', `初始本地管理员注册成功: ${user.username}`);
-      res.status(201).json({ user: serializeUser(user) });
+      res.status(201).json({ user: serializeUser(database, user) });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '注册失败';
       const status = msg.includes('已存在管理员') ? 403 : 400;
@@ -143,7 +168,7 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
     const { token, expiresAt } = createSession(database, user.id);
     setSessionCookie(req, res, config, token, expiresAt);
     logger.info('auth', `本地用户登录成功: ${user.username}`);
-    res.json({ user: serializeUser(user) });
+    res.json({ user: serializeUser(database, user) });
   });
 
   router.post('/logout', (req, res) => {
@@ -172,7 +197,22 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
     const updated = database.db
       .prepare('SELECT * FROM users WHERE id = ?')
       .get(user.id) as unknown as UserRow;
-    res.json({ user: serializeUser(updated) });
+    res.json({ user: serializeUser(database, updated) });
+  });
+
+  router.delete('/identities/:provider', requireAuth, (req: AuthedRequest, res) => {
+    const pid = req.params.provider;
+    if (pid !== 'authentik' && pid !== 'google') {
+      res.status(400).json({ error: '不支持的登录方式' });
+      return;
+    }
+    try {
+      const updated = unlinkUserIdentity(database, req.user!.id, pid);
+      logger.info('auth', `用户 ${req.user!.username} 已解绑 ${pid} 登录方式`);
+      res.json({ user: serializeUser(database, updated) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '解绑失败' });
+    }
   });
 
   router.patch('/admin/settings', requireAdmin, (req: AuthedRequest, res) => {
@@ -221,7 +261,7 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
     const rows = database.db
       .prepare('SELECT * FROM users ORDER BY id ASC')
       .all() as unknown as UserRow[];
-    res.json({ users: rows.map(serializeUser) });
+    res.json({ users: rows.map((row) => serializeUser(database, row)) });
   });
 
   router.patch('/admin/users/:id', requireAdmin, (req: AuthedRequest, res) => {
@@ -267,7 +307,7 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
     const updated = database.db
       .prepare('SELECT * FROM users WHERE id = ?')
       .get(targetId) as unknown as UserRow;
-    res.json({ user: serializeUser(updated) });
+    res.json({ user: serializeUser(database, updated) });
   });
 
   router.delete('/admin/users/:id', requireAdmin, (req: AuthedRequest, res) => {
@@ -313,6 +353,7 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
       database.db.prepare('DELETE FROM up_next_items WHERE user_id = ?').run(targetId);
       database.db.prepare('DELETE FROM latest_items WHERE user_id = ?').run(targetId);
       database.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(targetId);
+      database.db.prepare('DELETE FROM user_identities WHERE user_id = ?').run(targetId);
       const delServers = database.db.prepare('DELETE FROM emby_servers WHERE user_id = ?').run(targetId);
       database.db.prepare('DELETE FROM users WHERE id = ?').run(targetId);
       database.db.exec('COMMIT');
@@ -354,7 +395,37 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
     }
   });
 
-  router.get('/oidc/:provider/callback', async (req, res) => {
+  router.get('/oidc/:provider/link', (req: AuthedRequest, res) => {
+    const pid = req.params.provider;
+    if (!req.user) {
+      res.redirect('/?auth_error=' + encodeURIComponent('请先登录后再绑定第三方账号'));
+      return;
+    }
+    if (req.user.auth_provider === 'local') {
+      res.redirect('/settings?link_error=' + encodeURIComponent('本地管理员兜底账号不支持绑定第三方 OIDC'));
+      return;
+    }
+    if (pid !== 'authentik' && pid !== 'google') {
+      res.redirect('/settings?link_error=' + encodeURIComponent('不支持的 OIDC 登录方式'));
+      return;
+    }
+    const provider = getActiveOidcProviders(database, config).find((p) => p.id === pid);
+    if (!provider) {
+      res.redirect('/settings?link_error=' + encodeURIComponent('该 OIDC 登录方式尚未启用'));
+      return;
+    }
+    void startOidcFlow(config, provider, { mode: 'link', linkUserId: req.user.id })
+      .then((authUrl) => {
+        res.redirect(authUrl);
+      })
+      .catch((err) => {
+        logger.error('oidc', `启动 ${pid} 账号绑定失败`, err);
+        const msg = encodeURIComponent(err instanceof Error ? err.message : 'OIDC 初始化失败');
+        res.redirect(`/settings?link_error=${msg}`);
+      });
+  });
+
+  router.get('/oidc/:provider/callback', async (req: AuthedRequest, res) => {
     const pid = req.params.provider;
     if (pid !== 'authentik' && pid !== 'google') {
       res.status(404).send('不支持的 OIDC 登录方式');
@@ -366,26 +437,34 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
       return;
     }
     const { code, state, error, error_description } = req.query as Record<string, string | undefined>;
+    const flowMode = state ? peekOidcStateMode(state) : 'login';
+    const errBase = flowMode === 'link' ? '/settings?link_error=' : '/?auth_error=';
+
     if (error) {
       logger.warn('oidc', `${pid} OIDC 回调返回错误: ${error_description || error}`);
       const msg = encodeURIComponent(error_description || error);
-      res.redirect(`/?auth_error=${msg}`);
+      res.redirect(`${errBase}${msg}`);
       return;
     }
     if (!code || !state) {
-      res.redirect('/?auth_error=' + encodeURIComponent('缺少授权回调参数'));
+      res.redirect(`${errBase}${encodeURIComponent('缺少授权回调参数')}`);
       return;
     }
     try {
-      const user = await completeOidcFlow(database, config, provider, code, state);
-      const { token, expiresAt } = createSession(database, user.id);
+      const result = await completeOidcFlow(database, config, provider, code, state, req.user?.id);
+      if (result.mode === 'link') {
+        logger.info('oidc', `${pid} 账号绑定成功: ${result.user.username}`);
+        res.redirect(`/settings?link_ok=${encodeURIComponent(provider.name)}`);
+        return;
+      }
+      const { token, expiresAt } = createSession(database, result.user.id);
       setSessionCookie(req, res, config, token, expiresAt);
-      logger.info('oidc', `${pid} OIDC 登录成功: ${user.username}`);
+      logger.info('oidc', `${pid} OIDC 登录成功: ${result.user.username}${result.mergedByEmail ? ' (同邮箱自动合并)' : ''}`);
       res.redirect('/');
     } catch (err) {
       logger.error('oidc', `${pid} OIDC 回调处理失败`, err);
-      const msg = encodeURIComponent(err instanceof Error ? err.message : 'OIDC 登录失败');
-      res.redirect(`/?auth_error=${msg}`);
+      const msg = encodeURIComponent(err instanceof Error ? err.message : 'OIDC 操作失败');
+      res.redirect(`${errBase}${msg}`);
     }
   });
 

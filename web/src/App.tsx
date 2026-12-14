@@ -3,6 +3,7 @@ import {
   AdminSettings,
   api,
   AuthProvidersInfo,
+  AvailableOidcProvider,
   DashboardData,
   setUnauthorizedHandler,
   UserProfile,
@@ -33,8 +34,9 @@ export function App() {
   const [booting, setBooting] = useState(true);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [adminSettings, setAdminSettings] = useState<AdminSettings | undefined>();
+  const [availableOidcProviders, setAvailableOidcProviders] = useState<AvailableOidcProvider[]>([]);
   const [providers, setProviders] = useState<AuthProvidersInfo | null>(null);
-  const [version, setVersion] = useState('1.5.2');
+  const [version, setVersion] = useState('1.6.0');
   const [repoUrl, setRepoUrl] = useState('https://github.com/feimao999/EmbyTracktv');
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -132,6 +134,7 @@ export function App() {
       if (meRes.status === 'fulfilled') {
         setUser(meRes.value.user);
         setAdminSettings(meRes.value.adminSettings);
+        setAvailableOidcProviders(meRes.value.availableOidcProviders || []);
         if (meRes.value.version) setVersion(meRes.value.version);
         if (meRes.value.repoUrl) setRepoUrl(meRes.value.repoUrl);
       }
@@ -195,6 +198,7 @@ export function App() {
           setAuthError(null);
           setUser(me.user || loggedInUser);
           setAdminSettings(me.adminSettings);
+          setAvailableOidcProviders(me.availableOidcProviders || []);
           navigateTab('home');
         }}
       />
@@ -234,9 +238,31 @@ export function App() {
           user={user}
           version={version}
           repoUrl={repoUrl}
+          availableOidcProviders={availableOidcProviders}
           adminSettings={adminSettings}
           onUserUpdated={setUser}
-          onAdminUpdated={setAdminSettings}
+          onAdminUpdated={(next) => {
+            setAdminSettings(next);
+            setAvailableOidcProviders([
+              {
+                id: 'authentik',
+                name: next.authentik.name || 'Authentik',
+                enabled: Boolean(
+                  next.authentik.enabled &&
+                    next.authentik.issuer &&
+                    next.authentik.clientId &&
+                    next.authentik.hasClientSecret,
+                ),
+              },
+              {
+                id: 'google',
+                name: next.google.name || 'Google',
+                enabled: Boolean(
+                  next.google.enabled && next.google.clientId && next.google.hasClientSecret,
+                ),
+              },
+            ]);
+          }}
           onSyncStarted={startSyncStatusPolling}
           onDataChanged={() => setRefreshSignal((n) => n + 1)}
           onLogout={() => void handleLogout()}

@@ -5,9 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { AppDatabase } from '../server/db.js';
-import { AppConfig } from '../server/config.js';
+import { AppConfig, OidcProviderConfig } from '../server/config.js';
 import { createApp } from '../server/index.js';
-import { createSession, SESSION_COOKIE_NAME } from '../server/auth.js';
+import {
+  createSession,
+  linkOidcIdentityToUser,
+  resolveOidcLoginUser,
+  SESSION_COOKIE_NAME,
+} from '../server/auth.js';
 import { encryptSecret, decryptSecret, hashPassword, verifyPassword } from '../server/crypto.js';
 
 function createTempDir(): string {
@@ -311,7 +316,7 @@ test('end-to-end v1.3: 10m default sync, no history import, server edit, user de
     // 1. Health & version check
     const health = await admin.request('/api/health');
     assert.equal(health.status, 200);
-    assert.equal(health.json.version, '1.5.2');
+    assert.equal(health.json.version, '1.6.0');
 
     // 2. Register local admin
     const reg = await admin.request('/api/auth/register', {
@@ -600,6 +605,172 @@ test('v1.5 security: local admin cannot be deleted, restart clears sessions, env
     assert.equal(loginRecovered.json.user.isAdmin, true);
   } finally {
     srv4.server.close();
+    database.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.6 multi-identity: same-email auto-merge, manual OIDC linking, and safe unlinking', async () => {
+  const tempDir = createTempDir();
+  const posterDir = path.join(tempDir, 'posters');
+  fs.mkdirSync(posterDir, { recursive: true });
+
+  const config: AppConfig = {
+    port: 0,
+    host: '127.0.0.1',
+    dataDir: tempDir,
+    dbPath: path.join(tempDir, 'identities.db'),
+    posterDir,
+    publicUrl: 'https://watch.example.com',
+    appSecret: 'unit-test-secret-value-at-least-32-chars',
+    cookieSecure: 'auto',
+    defaultSyncIntervalMinutes: 10,
+    allowLocalAuthEnv: true,
+    tmdbApiKeyEnv: '',
+    envOidcDefaults: {},
+  };
+
+  const authentikProvider: OidcProviderConfig = {
+    id: 'authentik',
+    name: 'Authentik',
+    issuer: 'https://auth.example.com/application/o/emby',
+    clientId: 'authk-id',
+    clientSecret: 'authk-sec',
+    scopes: 'openid profile email',
+    enabled: true,
+    allowRegister: true,
+  };
+
+  const googleProvider: OidcProviderConfig = {
+    id: 'google',
+    name: 'Google',
+    issuer: 'https://accounts.google.com',
+    clientId: 'google-id',
+    clientSecret: 'google-sec',
+    scopes: 'openid profile email',
+    enabled: true,
+    allowRegister: false, // New Google registrations disabled!
+  };
+
+  const database = new AppDatabase(config.dbPath);
+  const app = createApp(database, config);
+  const srv = await startServer(app);
+
+  try {
+    // 1. Register local admin first
+    const localClient = new CookieJarClient(srv.baseUrl);
+    const reg = await localClient.request('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'admin', password: 'password123' }),
+    });
+    assert.equal(reg.status, 201);
+    const localUserId = reg.json.user.id;
+
+    // 2. Authentik user signs up with alice@example.com
+    const authkRes = resolveOidcLoginUser(database, config, authentikProvider, {
+      sub: 'authk-sub-alice',
+      email: 'Alice@Example.com',
+      emailVerified: true,
+      preferredUsername: 'alice',
+      displayName: 'Alice',
+      avatarUrl: null,
+    });
+    assert.equal(authkRes.mergedByEmail, false);
+    const aliceId = authkRes.user.id;
+
+    // Promote Alice to admin
+    database.db.prepare('UPDATE users SET is_admin = 1 WHERE id = ?').run(aliceId);
+
+    // 3. Same email logs in via Google (even though google.allowRegister === false!) -> auto-merges into Alice!
+    const googleRes = resolveOidcLoginUser(database, config, googleProvider, {
+      sub: 'google-sub-alice',
+      email: 'alice@example.com',
+      emailVerified: true,
+      preferredUsername: 'alice',
+      displayName: 'Alice Google',
+      avatarUrl: 'https://example.com/avatar.png',
+    });
+    assert.equal(googleRes.mergedByEmail, true);
+    assert.equal(googleRes.user.id, aliceId);
+    assert.equal(googleRes.user.is_admin, 1);
+
+    // 4. Stranger with different Google email is STILL blocked because google.allowRegister === false
+    assert.throws(
+      () =>
+        resolveOidcLoginUser(database, config, googleProvider, {
+          sub: 'google-sub-stranger',
+          email: 'stranger@gmail.com',
+          emailVerified: true,
+          preferredUsername: 'stranger',
+          displayName: 'Stranger',
+          avatarUrl: null,
+        }),
+      /管理员已禁止/,
+    );
+
+    // 5. Verify GET /api/auth/me exposes both bound identities
+    const aliceSession = createSession(database, aliceId);
+    const aliceHeaders = { Cookie: `${SESSION_COOKIE_NAME}=${aliceSession.token}` };
+    const meRes = await fetch(`${srv.baseUrl}/api/auth/me`, { headers: aliceHeaders });
+    assert.equal(meRes.status, 200);
+    const meJson = (await meRes.json()) as {
+      user: { identities: Array<{ provider: string; email: string | null }> };
+      availableOidcProviders: Array<{ id: string; enabled: boolean }>;
+    };
+    assert.equal(meJson.user.identities.length, 2);
+    assert.deepEqual(
+      meJson.user.identities.map((i) => i.provider),
+      ['authentik', 'google'],
+    );
+    assert.equal(meJson.availableOidcProviders.length, 2);
+
+    // 6. Unlink primary provider (authentik) -> succeeds and promotes google as primary on users row
+    const unlinkAuthk = await fetch(`${srv.baseUrl}/api/auth/identities/authentik`, {
+      method: 'DELETE',
+      headers: aliceHeaders,
+    });
+    assert.equal(unlinkAuthk.status, 200);
+    const unlinkAuthkJson = (await unlinkAuthk.json()) as {
+      user: { authProvider: string; identities: Array<{ provider: string }> };
+    };
+    assert.equal(unlinkAuthkJson.user.authProvider, 'google');
+    assert.equal(unlinkAuthkJson.user.identities.length, 1);
+
+    // 7. Unlinking the last remaining identity (google) MUST be blocked!
+    const unlinkLast = await fetch(`${srv.baseUrl}/api/auth/identities/google`, {
+      method: 'DELETE',
+      headers: aliceHeaders,
+    });
+    assert.equal(unlinkLast.status, 400);
+    const unlinkLastJson = (await unlinkLast.json()) as { error: string };
+    assert.match(unlinkLastJson.error, /至少需要保留一种登录方式/);
+
+    // 8. Manual link of Authentik with a DIFFERENT email back onto Alice works!
+    const linked = linkOidcIdentityToUser(database, aliceId, authentikProvider, {
+      sub: 'authk-sub-alice-alt',
+      email: 'alice-work@company.com',
+      emailVerified: true,
+      preferredUsername: 'alice_work',
+      displayName: 'Alice Work',
+      avatarUrl: null,
+    });
+    assert.equal(linked.id, aliceId);
+
+    // 9. Local fallback admin cannot bind OIDC
+    assert.throws(
+      () =>
+        linkOidcIdentityToUser(database, localUserId, googleProvider, {
+          sub: 'google-sub-local-try',
+          email: 'admin@gmail.com',
+          emailVerified: true,
+          preferredUsername: 'admin',
+          displayName: 'Admin',
+          avatarUrl: null,
+        }),
+      /本地管理员兜底账号不支持绑定/,
+    );
+  } finally {
+    srv.server.close();
     database.close();
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

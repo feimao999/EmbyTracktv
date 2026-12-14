@@ -4,6 +4,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Link2,
   LogOut,
   Pencil,
   Plus,
@@ -12,11 +13,13 @@ import {
   Shield,
   Sliders,
   Trash2,
+  Unlink,
   Users,
 } from 'lucide-react';
 import {
   AdminSettings,
   api,
+  AvailableOidcProvider,
   EmbyServerInfo,
   formatDateTime,
   LibraryInfo,
@@ -29,6 +32,7 @@ interface SettingsPageProps {
   user: UserProfile;
   version: string;
   repoUrl: string;
+  availableOidcProviders: AvailableOidcProvider[];
   adminSettings?: AdminSettings;
   onUserUpdated: (user: UserProfile) => void;
   onAdminUpdated: (s: AdminSettings) => void;
@@ -99,6 +103,7 @@ export function SettingsPage({
   user,
   version,
   repoUrl,
+  availableOidcProviders,
   adminSettings,
   onUserUpdated,
   onAdminUpdated,
@@ -114,6 +119,7 @@ export function SettingsPage({
   const [addServerMsg, setAddServerMsg] = useState<InlineMsg>(null);
   const [editServerMsg, setEditServerMsg] = useState<InlineMsg>(null);
   const [prefsMsg, setPrefsMsg] = useState<InlineMsg>(null);
+  const [identitiesMsg, setIdentitiesMsg] = useState<InlineMsg>(null);
   const [oidcMsg, setOidcMsg] = useState<InlineMsg>(null);
   const [oidcModalMsg, setOidcModalMsg] = useState<InlineMsg>(null);
   const [policyMsg, setPolicyMsg] = useState<InlineMsg>(null);
@@ -158,6 +164,8 @@ export function SettingsPage({
   const [deleteTarget, setDeleteTarget] = useState<EmbyServerInfo | null>(null);
   const [keepHistoryOnDelete, setKeepHistoryOnDelete] = useState(true);
   const [deleteUserTarget, setDeleteUserTarget] = useState<UserProfile | null>(null);
+  const [unlinkTarget, setUnlinkTarget] = useState<{ id: 'authentik' | 'google'; name: string } | null>(null);
+  const [unlinking, setUnlinking] = useState(false);
 
   // Personal preferences
   const [displayName, setDisplayName] = useState(user.displayName);
@@ -231,6 +239,20 @@ export function SettingsPage({
     void loadServers();
     void loadAdminUsers();
   }, [loadServers, loadAdminUsers]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const linkOk = params.get('link_ok');
+    const linkErr = params.get('link_error');
+    if (linkOk || linkErr) {
+      if (linkOk) {
+        setIdentitiesMsg({ type: 'info', text: `已成功绑定 ${linkOk} 登录方式！` });
+      } else if (linkErr) {
+        setIdentitiesMsg({ type: 'error', text: linkErr });
+      }
+      window.history.replaceState({}, '', '/settings');
+    }
+  }, []);
 
   const editingServer = servers.find((s) => s.id === editingServerId) || null;
 
@@ -538,6 +560,27 @@ export function SettingsPage({
     }
   };
 
+  const handleConfirmUnlinkIdentity = async () => {
+    if (!unlinkTarget) return;
+    setUnlinking(true);
+    setIdentitiesMsg(null);
+    try {
+      const res = await api.unlinkIdentity(unlinkTarget.id);
+      const removedName = unlinkTarget.name;
+      setUnlinkTarget(null);
+      onUserUpdated(res.user);
+      if (user.isAdmin) {
+        void loadAdminUsers();
+      }
+      setIdentitiesMsg({ type: 'info', text: `已解绑 ${removedName} 登录方式。` });
+    } catch (err) {
+      setUnlinkTarget(null);
+      setIdentitiesMsg({ type: 'error', text: err instanceof Error ? err.message : '解绑失败' });
+    } finally {
+      setUnlinking(false);
+    }
+  };
+
   const handleConfirmDeleteUser = async () => {
     if (!deleteUserTarget) return;
     setUsersMsg(null);
@@ -703,6 +746,104 @@ export function SettingsPage({
         </form>
       </section>
 
+      {/* Linked Login Methods */}
+      <section className="card">
+        <div className="section-header" style={{ marginBlockEnd: '0.65rem' }}>
+          <h2 className="section-title">
+            <Link2 size={18} /> 登录方式与账号绑定
+          </h2>
+          <InlineFeedback msg={identitiesMsg} />
+        </div>
+
+        {user.authProvider === 'local' ? (
+          <div className="lib-table">
+            <div className="lib-row">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                <strong style={{ fontSize: '0.92rem' }}>本地管理员账号</strong>
+                <span className="tag tag-accent">@{user.username}</span>
+              </div>
+              <span className="muted" style={{ fontSize: '0.8rem' }}>
+                系统兜底账号，不支持绑定第三方 OIDC
+              </span>
+            </div>
+          </div>
+        ) : (
+          <>
+            <p className="muted" style={{ margin: '0 0 0.85rem', fontSize: '0.86rem' }}>
+              可在此将多个第三方登录方式绑定到当前账号（同一已验证邮箱登录时也会自动合并为同一账号），共享全部 Emby 服务器与观影历史。
+            </p>
+            <div className="lib-table">
+              {(
+                [
+                  {
+                    id: 'authentik' as const,
+                    defaultName: 'Authentik',
+                  },
+                  {
+                    id: 'google' as const,
+                    defaultName: 'Google',
+                  },
+                ]
+              ).map(({ id, defaultName }) => {
+                const providerInfo = availableOidcProviders.find((p) => p.id === id);
+                const label = providerInfo?.name || defaultName;
+                const enabled = providerInfo?.enabled ?? false;
+                const identities = user.identities || [];
+                const bound = identities.find((item) => item.provider === id);
+                const canUnlink = identities.length > 1;
+
+                return (
+                  <div key={id} className="lib-row">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: '0.92rem' }}>{label}</strong>
+                      {bound ? (
+                        <>
+                          <span className="tag tag-accent">已绑定</span>
+                          <span className="muted" style={{ fontSize: '0.82rem' }}>
+                            {bound.email || bound.displayName || '已关联'}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="tag">{enabled ? '未绑定' : '未启用'}</span>
+                      )}
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                      {bound ? (
+                        canUnlink ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            disabled={unlinking}
+                            onClick={() => setUnlinkTarget({ id, name: label })}
+                          >
+                            <Unlink size={14} />
+                            <span>解绑</span>
+                          </button>
+                        ) : (
+                          <span className="muted" style={{ fontSize: '0.8rem' }}>
+                            唯一登录方式（不可解绑）
+                          </span>
+                        )
+                      ) : enabled ? (
+                        <a href={`/api/auth/oidc/${id}/link`} className="btn btn-sm btn-primary">
+                          <Link2 size={14} />
+                          <span>绑定 {label}</span>
+                        </a>
+                      ) : (
+                        <span className="muted" style={{ fontSize: '0.8rem' }}>
+                          管理员尚未启用
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+      </section>
+
       {/* Admin Settings */}
       {user.isAdmin && adminSettings && (
         <>
@@ -802,9 +943,18 @@ export function SettingsPage({
                         @{u.username}
                         {u.email ? ` · ${u.email}` : ''}
                       </span>
-                      <span className="tag">
-                        {isLocal ? '本地管理员' : u.authProvider === 'authentik' ? 'Authentik' : 'Google'}
-                      </span>
+                      {isLocal ? (
+                        <span className="tag">本地管理员</span>
+                      ) : (
+                        (u.identities && u.identities.length > 0
+                          ? u.identities.map((id) => id.provider)
+                          : [u.authProvider]
+                        ).map((prov) => (
+                          <span key={prov} className="tag">
+                            {prov === 'authentik' ? 'Authentik' : prov === 'google' ? 'Google' : prov}
+                          </span>
+                        ))
+                      )}
                       {u.isAdmin && <span className="tag tag-accent">管理员</span>}
                       {isLocal && !adminSettings.localAuthEnabled && (
                         <span className="tag tag-danger">已禁用</span>
@@ -1499,6 +1649,21 @@ export function SettingsPage({
         onExtraCheckboxChange={setKeepHistoryOnDelete}
         onConfirm={() => void handleDeleteServer()}
         onClose={() => setDeleteTarget(null)}
+      />
+
+      {/* Confirm: Unlink OIDC Identity */}
+      <ConfirmDialog
+        open={Boolean(unlinkTarget)}
+        title={`解绑 ${unlinkTarget?.name || ''} 登录方式？`}
+        description={
+          unlinkTarget
+            ? `确定解绑 ${unlinkTarget.name} 吗？解绑后，使用该方式登录将不再直接进入当前账号（你仍可通过其余已绑定的登录方式进入）。`
+            : ''
+        }
+        confirmLabel="确认解绑"
+        destructive
+        onConfirm={() => void handleConfirmUnlinkIdentity()}
+        onClose={() => setUnlinkTarget(null)}
       />
 
       {/* Confirm: Delete User + All User Records */}

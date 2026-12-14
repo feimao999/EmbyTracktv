@@ -242,7 +242,7 @@ function getDeduplicatedUpNext(database: AppDatabase, userId: number) {
       posterUrl: mediaPosterUrl(row),
       backdropUrl: mediaBackdropUrl(row),
     });
-    if (result.length >= 12) break;
+    if (result.length >= 14) break;
   }
 
   return result;
@@ -285,7 +285,7 @@ function getDeduplicatedLatest(database: AppDatabase, userId: number) {
       libraryName: row.libraryName,
       posterUrl: latestPosterUrl(row),
     });
-    if (result.length >= 12) break;
+    if (result.length >= 14) break;
   }
   return result;
 }
