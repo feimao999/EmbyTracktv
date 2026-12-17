@@ -5,7 +5,7 @@ import { AppConfig } from '../config.js';
 import { AppDatabase } from '../db.js';
 import { AuthedRequest, requireAuth } from '../auth.js';
 import { sha256Hex } from '../crypto.js';
-import { ensureLatestItemPoster, ensureMediaImage } from '../images.js';
+import { ensureLatestItemPoster, ensureMediaImage, touchCachedImage } from '../images.js';
 
 const VISIBLE_LIBRARY_CLAUSE = '(we.library_db_id IS NULL OR el.is_visible = 1)';
 
@@ -305,6 +305,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       res.status(404).end();
       return;
     }
+    touchCachedImage(config.posterDir, filename);
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.sendFile(filename, { root: config.posterDir });
   });

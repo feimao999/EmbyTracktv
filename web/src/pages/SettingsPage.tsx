@@ -4,6 +4,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  HardDrive,
   Link2,
   LogOut,
   Pencil,
@@ -22,6 +23,7 @@ import {
   AvailableOidcProvider,
   EmbyServerInfo,
   formatDateTime,
+  ImageCacheStats,
   LibraryInfo,
   UserProfile,
 } from '../api';
@@ -90,6 +92,14 @@ function buildEmbyUrl(protocol: 'http://' | 'https://', rawHost: string): string
   return `${protocol}${trimmed}`;
 }
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 function InlineFeedback({ msg }: { msg: InlineMsg }) {
   if (!msg) return null;
   return (
@@ -123,6 +133,7 @@ export function SettingsPage({
   const [oidcMsg, setOidcMsg] = useState<InlineMsg>(null);
   const [oidcModalMsg, setOidcModalMsg] = useState<InlineMsg>(null);
   const [policyMsg, setPolicyMsg] = useState<InlineMsg>(null);
+  const [cacheMsg, setCacheMsg] = useState<InlineMsg>(null);
   const [usersMsg, setUsersMsg] = useState<InlineMsg>(null);
 
   // Secondary modals open state
@@ -166,6 +177,7 @@ export function SettingsPage({
   const [deleteUserTarget, setDeleteUserTarget] = useState<UserProfile | null>(null);
   const [unlinkTarget, setUnlinkTarget] = useState<{ id: 'authentik' | 'google'; name: string } | null>(null);
   const [unlinking, setUnlinking] = useState(false);
+  const [clearCacheConfirmOpen, setClearCacheConfirmOpen] = useState(false);
 
   // Personal preferences
   const [displayName, setDisplayName] = useState(user.displayName);
@@ -179,6 +191,12 @@ export function SettingsPage({
   const [globalSyncInterval, setGlobalSyncInterval] = useState(
     String(adminSettings?.syncIntervalMinutes ?? 10),
   );
+  const [imageCacheStats, setImageCacheStats] = useState<ImageCacheStats | null>(null);
+  const [cacheTtlDays, setCacheTtlDays] = useState(
+    String(adminSettings?.imageCacheTtlDays ?? 7),
+  );
+  const [savingCache, setSavingCache] = useState(false);
+  const [clearingCache, setClearingCache] = useState(false);
 
   const [authkEnabled, setAuthkEnabled] = useState(adminSettings?.authentik.enabled ?? false);
   const [authkAllowReg, setAuthkAllowReg] = useState(adminSettings?.authentik.allowRegister ?? true);
@@ -196,6 +214,7 @@ export function SettingsPage({
   useEffect(() => {
     if (!adminSettings) return;
     setGlobalSyncInterval(String(adminSettings.syncIntervalMinutes ?? 10));
+    setCacheTtlDays(String(adminSettings.imageCacheTtlDays ?? 7));
     setAuthkEnabled(adminSettings.authentik.enabled);
     setAuthkAllowReg(adminSettings.authentik.allowRegister);
     setAuthkName(adminSettings.authentik.name);
@@ -235,10 +254,20 @@ export function SettingsPage({
     if (res) setAdminUsers(res.users);
   }, [user.isAdmin]);
 
+  const loadImageCacheStats = useCallback(async () => {
+    if (!user.isAdmin) return;
+    const res = await api.getAdminImageCache().catch(() => null);
+    if (res) {
+      setImageCacheStats(res);
+      setCacheTtlDays(String(res.ttlDays));
+    }
+  }, [user.isAdmin]);
+
   useEffect(() => {
     void loadServers();
     void loadAdminUsers();
-  }, [loadServers, loadAdminUsers]);
+    void loadImageCacheStats();
+  }, [loadServers, loadAdminUsers, loadImageCacheStats]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -543,6 +572,52 @@ export function SettingsPage({
       setPolicyMsg({ type: 'error', text: err instanceof Error ? err.message : '保存失败' });
     } finally {
       setSavingPolicy(false);
+    }
+  };
+
+  const handleSaveImageCache = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingCache(true);
+    setCacheMsg(null);
+    try {
+      const days = Number(cacheTtlDays);
+      if (!Number.isFinite(days) || days < 1 || days > 365) {
+        setCacheMsg({ type: 'error', text: '请输入 1 ~ 365 之间的天数' });
+        return;
+      }
+      const updated = await api.updateAdminSettings({ imageCacheTtlDays: days });
+      onAdminUpdated(updated);
+      await loadImageCacheStats();
+      setCacheMsg({
+        type: 'info',
+        text: `已保存：超过 ${updated.imageCacheTtlDays ?? days} 天未访问的图片将自动清理。`,
+      });
+    } catch (err) {
+      setCacheMsg({ type: 'error', text: err instanceof Error ? err.message : '保存失败' });
+    } finally {
+      setSavingCache(false);
+    }
+  };
+
+  const handleConfirmClearImageCache = async () => {
+    setClearingCache(true);
+    setCacheMsg(null);
+    try {
+      const res = await api.clearAdminImageCache();
+      setClearCacheConfirmOpen(false);
+      setImageCacheStats(res.stats);
+      setCacheMsg({
+        type: 'info',
+        text:
+          res.deletedCount > 0
+            ? `已清空 ${res.deletedCount} 张图片（释放 ${formatBytes(res.deletedBytes)}）。`
+            : '当前图片缓存已为空。',
+      });
+    } catch (err) {
+      setClearCacheConfirmOpen(false);
+      setCacheMsg({ type: 'error', text: err instanceof Error ? err.message : '清空失败' });
+    } finally {
+      setClearingCache(false);
     }
   };
 
@@ -872,6 +947,67 @@ export function SettingsPage({
                   {savingPolicy ? '保存中...' : '保存轮询间隔'}
                 </button>
                 <InlineFeedback msg={policyMsg} />
+              </div>
+            </form>
+          </section>
+
+          {/* Image Cache Management */}
+          <section className="card">
+            <h2 className="section-title" style={{ marginBlockEnd: '0.5rem' }}>
+              <HardDrive size={18} /> 管理员设置 · 图片缓存管理
+            </h2>
+            <p className="muted" style={{ margin: '0 0 0.85rem', fontSize: '0.86rem' }}>
+              后台定时轮询不会下载图片，仅在打开网页浏览时按需缓存压缩小图；被清理的旧图在下次翻阅历史时会自动从 Emby 重新拉取。
+            </p>
+
+            <div className="server-card" style={{ marginBlockEnd: '0.9rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                  <strong>当前磁盘占用</strong>
+                  <span className="tag tag-accent">
+                    {imageCacheStats ? formatBytes(imageCacheStats.totalBytes) : '加载中...'}
+                  </span>
+                  {imageCacheStats && (
+                    <span className="tag">{imageCacheStats.fileCount} 张图片</span>
+                  )}
+                </div>
+                <span className="muted" style={{ fontSize: '0.8rem' }}>
+                  容量上限 {imageCacheStats?.maxMb ?? adminSettings.imageCacheMaxMb ?? 200} MB
+                  {imageCacheStats?.lastCleanupAt
+                    ? ` · 上次自动清理：${formatDateTime(imageCacheStats.lastCleanupAt)}`
+                    : ''}
+                </span>
+              </div>
+            </div>
+
+            <form onSubmit={handleSaveImageCache} className="form-stack">
+              <div className="field" style={{ maxInlineSize: '360px' }}>
+                <label htmlFor="admin-cache-ttl">未访问图片自动清理天数（1 ~ 365，默认 7 天）</label>
+                <input
+                  id="admin-cache-ttl"
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]+"
+                  className="input"
+                  value={cacheTtlDays}
+                  onChange={(e) => setCacheTtlDays(e.target.value)}
+                />
+              </div>
+
+              <div className="action-row">
+                <button type="submit" className="btn btn-primary" disabled={savingCache}>
+                  {savingCache ? '保存中...' : '保存清理策略'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={clearingCache}
+                  onClick={() => setClearCacheConfirmOpen(true)}
+                >
+                  <Trash2 size={14} />
+                  <span>{clearingCache ? '清空中...' : '立即清空缓存'}</span>
+                </button>
+                <InlineFeedback msg={cacheMsg} />
               </div>
             </form>
           </section>
@@ -1649,6 +1785,17 @@ export function SettingsPage({
         onExtraCheckboxChange={setKeepHistoryOnDelete}
         onConfirm={() => void handleDeleteServer()}
         onClose={() => setDeleteTarget(null)}
+      />
+
+      {/* Confirm: Clear Image Cache */}
+      <ConfirmDialog
+        open={clearCacheConfirmOpen}
+        title="立即清空全部图片缓存？"
+        description="确定删除本地已缓存的全部海报与剧照文件吗？不会影响任何观影记录，后续浏览页面时会按需重新从 Emby 拉取。"
+        confirmLabel="确认清空"
+        destructive
+        onConfirm={() => void handleConfirmClearImageCache()}
+        onClose={() => setClearCacheConfirmOpen(false)}
       />
 
       {/* Confirm: Unlink OIDC Identity */}

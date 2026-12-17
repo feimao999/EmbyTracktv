@@ -1,8 +1,11 @@
 import { AppConfig } from './config.js';
 import { AppDatabase } from './db.js';
 import { getGlobalSyncIntervalMinutes } from './auth.js';
+import { cleanupImageCache, getImageCacheLastCleanupAt } from './images.js';
 import { syncEmbyServer } from './sync.js';
 import { logger } from './logger.js';
+
+const IMAGE_CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000; // Check & prune expired/LRU images every 6 hours
 
 export class SyncScheduler {
   private timer: NodeJS.Timeout | null = null;
@@ -65,6 +68,16 @@ export class SyncScheduler {
           } catch (err) {
             logger.error('scheduler', `服务器 ${row.name} (#${row.id}) 定时同步异常`, err);
           }
+        }
+      }
+
+      const lastCleanupIso = getImageCacheLastCleanupAt(this.database);
+      const lastCleanupMs = lastCleanupIso ? Date.parse(lastCleanupIso) : 0;
+      if (!lastCleanupMs || Number.isNaN(lastCleanupMs) || now - lastCleanupMs >= IMAGE_CLEANUP_INTERVAL_MS) {
+        try {
+          await cleanupImageCache(this.database, this.config);
+        } catch (err) {
+          logger.error('scheduler', '定时清理图片缓存异常', err);
         }
       }
     } finally {

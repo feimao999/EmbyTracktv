@@ -20,7 +20,241 @@ export interface ImageSourceRef {
   tmdbId?: string;
 }
 
+export const DEFAULT_IMAGE_CACHE_TTL_DAYS = 7;
+export const DEFAULT_IMAGE_CACHE_MAX_MB = 200;
+const TOUCH_THROTTLE_MS = 60 * 60 * 1000; // Refresh mtime at most once per hour per file
+const IMAGE_FILE_RE = /\.(jpg|jpeg|png|webp|gif)$/i;
+
+export interface ImageCacheStats {
+  fileCount: number;
+  totalBytes: number;
+  ttlDays: number;
+  maxMb: number;
+  lastCleanupAt: string | null;
+}
+
+export interface ImageCacheCleanupResult {
+  deletedCount: number;
+  deletedBytes: number;
+  remainingCount: number;
+  remainingBytes: number;
+}
+
 const inflightImageLoads = new Map<string, Promise<string | null>>();
+let activeCleanupPromise: Promise<ImageCacheCleanupResult> | null = null;
+
+export function getImageCacheTtlDays(database: AppDatabase): number {
+  const raw = database.getSetting('image_cache_ttl_days');
+  if (raw !== null) {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 1) return Math.min(365, Math.round(n));
+  }
+  return DEFAULT_IMAGE_CACHE_TTL_DAYS;
+}
+
+export function setImageCacheTtlDays(database: AppDatabase, days: number): number {
+  const clamped = Math.min(365, Math.max(1, Math.round(days)));
+  database.setSetting('image_cache_ttl_days', String(clamped));
+  return clamped;
+}
+
+export function getImageCacheMaxMb(database: AppDatabase): number {
+  const raw = database.getSetting('image_cache_max_mb');
+  if (raw !== null) {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 20) return Math.min(5000, Math.round(n));
+  }
+  return DEFAULT_IMAGE_CACHE_MAX_MB;
+}
+
+export function getImageCacheLastCleanupAt(database: AppDatabase): string | null {
+  return database.getSetting('image_cache_last_cleanup_at');
+}
+
+export function touchCachedImage(posterDir: string, filename: string): void {
+  const fullPath = path.join(posterDir, filename);
+  void fsp
+    .stat(fullPath)
+    .then((st) => {
+      const nowMs = Date.now();
+      if (nowMs - st.mtimeMs >= TOUCH_THROTTLE_MS) {
+        const now = new Date(nowMs);
+        return fsp.utimes(fullPath, now, now);
+      }
+      return undefined;
+    })
+    .catch(() => undefined);
+}
+
+interface CachedFileEntry {
+  name: string;
+  fullPath: string;
+  size: number;
+  mtimeMs: number;
+}
+
+async function listCachedImages(posterDir: string): Promise<CachedFileEntry[]> {
+  if (!fs.existsSync(posterDir)) return [];
+  const names = await fsp.readdir(posterDir).catch(() => [] as string[]);
+  const entries: CachedFileEntry[] = [];
+  for (const name of names) {
+    if (!IMAGE_FILE_RE.test(name)) continue;
+    const fullPath = path.join(posterDir, name);
+    try {
+      const st = await fsp.stat(fullPath);
+      if (st.isFile()) {
+        entries.push({ name, fullPath, size: st.size, mtimeMs: st.mtimeMs });
+      }
+    } catch {
+      // Ignore files deleted concurrently
+    }
+  }
+  return entries;
+}
+
+export async function getImageCacheStats(
+  database: AppDatabase,
+  config: AppConfig,
+): Promise<ImageCacheStats> {
+  const entries = await listCachedImages(config.posterDir);
+  let totalBytes = 0;
+  for (const entry of entries) {
+    totalBytes += entry.size;
+  }
+  return {
+    fileCount: entries.length,
+    totalBytes,
+    ttlDays: getImageCacheTtlDays(database),
+    maxMb: getImageCacheMaxMb(database),
+    lastCleanupAt: getImageCacheLastCleanupAt(database),
+  };
+}
+
+export async function cleanupImageCache(
+  database: AppDatabase,
+  config: AppConfig,
+  options?: { forceAll?: boolean; nowMs?: number },
+): Promise<ImageCacheCleanupResult> {
+  if (activeCleanupPromise) {
+    return activeCleanupPromise;
+  }
+
+  const run = async (): Promise<ImageCacheCleanupResult> => {
+    const forceAll = Boolean(options?.forceAll);
+    const nowMs = options?.nowMs ?? Date.now();
+    const ttlDays = getImageCacheTtlDays(database);
+    const maxBytes = getImageCacheMaxMb(database) * 1024 * 1024;
+    const cutoffMs = nowMs - ttlDays * 86_400_000;
+
+    const entries = await listCachedImages(config.posterDir);
+    const toDelete: CachedFileEntry[] = [];
+    const remaining: CachedFileEntry[] = [];
+
+    if (forceAll) {
+      toDelete.push(...entries);
+    } else {
+      for (const entry of entries) {
+        if (entry.mtimeMs < cutoffMs) {
+          toDelete.push(entry);
+        } else {
+          remaining.push(entry);
+        }
+      }
+
+      // Enforce total disk size cap by evicting least-recently-used files first
+      let remainingBytes = remaining.reduce((sum, e) => sum + e.size, 0);
+      if (remainingBytes > maxBytes) {
+        remaining.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        const kept: CachedFileEntry[] = [];
+        for (const entry of remaining) {
+          if (remainingBytes > maxBytes) {
+            toDelete.push(entry);
+            remainingBytes -= entry.size;
+          } else {
+            kept.push(entry);
+          }
+        }
+        remaining.length = 0;
+        remaining.push(...kept);
+      }
+    }
+
+    let deletedCount = 0;
+    let deletedBytes = 0;
+    const deletedNames: string[] = [];
+
+    for (const entry of toDelete) {
+      try {
+        await fsp.unlink(entry.fullPath);
+        deletedCount++;
+        deletedBytes += entry.size;
+        deletedNames.push(entry.name);
+      } catch {
+        // Already removed or inaccessible
+      }
+    }
+
+    // Clear stale cached filenames in DB (source_json stays intact so images auto-refetch when visited)
+    if (forceAll) {
+      database.db.exec('BEGIN');
+      try {
+        database.db.prepare('UPDATE media_items SET poster_path = NULL, backdrop_path = NULL').run();
+        database.db.prepare('UPDATE latest_items SET poster_path = NULL').run();
+        database.db.exec('COMMIT');
+      } catch (err) {
+        database.db.exec('ROLLBACK');
+        throw err;
+      }
+    } else if (deletedNames.length > 0) {
+      const clearMediaPoster = database.db.prepare(
+        'UPDATE media_items SET poster_path = NULL WHERE poster_path = ?',
+      );
+      const clearMediaBackdrop = database.db.prepare(
+        'UPDATE media_items SET backdrop_path = NULL WHERE backdrop_path = ?',
+      );
+      const clearLatestPoster = database.db.prepare(
+        'UPDATE latest_items SET poster_path = NULL WHERE poster_path = ?',
+      );
+      database.db.exec('BEGIN');
+      try {
+        for (const name of deletedNames) {
+          clearMediaPoster.run(name);
+          clearMediaBackdrop.run(name);
+          clearLatestPoster.run(name);
+        }
+        database.db.exec('COMMIT');
+      } catch (err) {
+        database.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+
+    const remainingBytesFinal = remaining.reduce((sum, e) => sum + e.size, 0);
+    database.setSetting('image_cache_last_cleanup_at', new Date(nowMs).toISOString());
+
+    if (deletedCount > 0 || forceAll) {
+      logger.info('images', forceAll ? '管理员已手动清空图片缓存' : '图片缓存自动清理完成', {
+        deletedCount,
+        deletedMb: Math.round((deletedBytes / (1024 * 1024)) * 100) / 100,
+        remainingCount: remaining.length,
+        remainingMb: Math.round((remainingBytesFinal / (1024 * 1024)) * 100) / 100,
+        ttlDays,
+      });
+    }
+
+    return {
+      deletedCount,
+      deletedBytes,
+      remainingCount: remaining.length,
+      remainingBytes: remainingBytesFinal,
+    };
+  };
+
+  activeCleanupPromise = run().finally(() => {
+    activeCleanupPromise = null;
+  });
+  return activeCleanupPromise;
+}
 
 async function writePosterAsync(
   posterDir: string,
@@ -131,6 +365,7 @@ export async function ensureMediaImage(
 
   const existingPath = kind === 'poster' ? row.poster_path : row.backdrop_path;
   if (existingPath && fs.existsSync(path.join(config.posterDir, existingPath))) {
+    touchCachedImage(config.posterDir, existingPath);
     return existingPath;
   }
 
@@ -176,6 +411,7 @@ export async function ensureLatestItemPoster(
   if (!row) return null;
 
   if (row.poster_path && fs.existsSync(path.join(config.posterDir, row.poster_path))) {
+    touchCachedImage(config.posterDir, row.poster_path);
     return row.poster_path;
   }
   if (!row.poster_source_json) return null;

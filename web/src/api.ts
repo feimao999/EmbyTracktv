@@ -43,9 +43,19 @@ export interface AdminOidcGoogle {
   callbackUrl: string;
 }
 
+export interface ImageCacheStats {
+  fileCount: number;
+  totalBytes: number;
+  ttlDays: number;
+  maxMb: number;
+  lastCleanupAt: string | null;
+}
+
 export interface AdminSettings {
   localAuthEnabled: boolean;
   syncIntervalMinutes: number;
+  imageCacheTtlDays?: number;
+  imageCacheMaxMb?: number;
   publicUrl: string;
   authentik: AdminOidcAuthentik;
   google: AdminOidcGoogle;
@@ -339,6 +349,7 @@ export const api = {
     }),
   updateAdminSettings: (payload: {
     syncIntervalMinutes?: number;
+    imageCacheTtlDays?: number;
     authentik?: Partial<AdminOidcAuthentik> & { clientSecret?: string };
     google?: Partial<AdminOidcGoogle> & { clientSecret?: string };
   }) =>
@@ -346,6 +357,16 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+  getAdminImageCache: () => apiFetch<ImageCacheStats>('/api/auth/admin/image-cache'),
+  clearAdminImageCache: () =>
+    apiFetch<{
+      ok: boolean;
+      deletedCount: number;
+      deletedBytes: number;
+      remainingCount: number;
+      remainingBytes: number;
+      stats: ImageCacheStats;
+    }>('/api/auth/admin/image-cache', { method: 'DELETE' }),
   getAdminUsers: () => apiFetch<{ users: UserProfile[] }>('/api/auth/admin/users'),
   updateAdminUser: (id: number, isAdmin: boolean) =>
     apiFetch<{ user: UserProfile }>(`/api/auth/admin/users/${id}`, {

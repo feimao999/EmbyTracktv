@@ -26,6 +26,13 @@ import {
   startOidcFlow,
   unlinkUserIdentity,
 } from '../auth.js';
+import {
+  cleanupImageCache,
+  getImageCacheMaxMb,
+  getImageCacheStats,
+  getImageCacheTtlDays,
+  setImageCacheTtlDays,
+} from '../images.js';
 import { logger } from '../logger.js';
 
 function serializeUser(database: AppDatabase, user: UserRow) {
@@ -54,6 +61,8 @@ function buildAdminSettingsPayload(database: AppDatabase, config: AppConfig) {
   return {
     localAuthEnabled: isLocalAuthEnabled(database, config),
     syncIntervalMinutes: getGlobalSyncIntervalMinutes(database, config),
+    imageCacheTtlDays: getImageCacheTtlDays(database),
+    imageCacheMaxMb: getImageCacheMaxMb(database),
     publicUrl: config.publicUrl,
     authentik: {
       name: authentik.name,
@@ -217,8 +226,9 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
 
   router.patch('/admin/settings', requireAdmin, (req: AuthedRequest, res) => {
     try {
-      const { syncIntervalMinutes, authentik, google } = req.body as {
+      const { syncIntervalMinutes, imageCacheTtlDays, authentik, google } = req.body as {
         syncIntervalMinutes?: number;
+        imageCacheTtlDays?: number;
         authentik?: {
           name?: string;
           issuer?: string;
@@ -248,12 +258,38 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
         logger.info('admin', `全站定时轮询间隔已更新为 ${clamped} 分钟`);
       }
 
+      if (typeof imageCacheTtlDays === 'number' && Number.isFinite(imageCacheTtlDays)) {
+        const clamped = setImageCacheTtlDays(database, imageCacheTtlDays);
+        logger.info('admin', `图片缓存自动清理天数已更新为 ${clamped} 天`);
+      }
+
       res.json(buildAdminSettingsPayload(database, config));
     } catch (err) {
       logger.warn('admin', '保存管理员设置失败', {
         error: err instanceof Error ? err.message : String(err),
       });
       res.status(400).json({ error: err instanceof Error ? err.message : '保存设置失败' });
+    }
+  });
+
+  router.get('/admin/image-cache', requireAdmin, async (_req, res) => {
+    try {
+      const stats = await getImageCacheStats(database, config);
+      res.json(stats);
+    } catch (err) {
+      logger.error('images', '读取图片缓存状态失败', err);
+      res.status(500).json({ error: '读取图片缓存状态失败' });
+    }
+  });
+
+  router.delete('/admin/image-cache', requireAdmin, async (_req, res) => {
+    try {
+      const result = await cleanupImageCache(database, config, { forceAll: true });
+      const stats = await getImageCacheStats(database, config);
+      res.json({ ok: true, ...result, stats });
+    } catch (err) {
+      logger.error('images', '清空图片缓存失败', err);
+      res.status(500).json({ error: '清空图片缓存失败' });
     }
   });
 

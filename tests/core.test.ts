@@ -13,6 +13,7 @@ import {
   resolveOidcLoginUser,
   SESSION_COOKIE_NAME,
 } from '../server/auth.js';
+import { cleanupImageCache, getImageCacheStats } from '../server/images.js';
 import { encryptSecret, decryptSecret, hashPassword, verifyPassword } from '../server/crypto.js';
 
 function createTempDir(): string {
@@ -316,7 +317,7 @@ test('end-to-end v1.3: 10m default sync, no history import, server edit, user de
     // 1. Health & version check
     const health = await admin.request('/api/health');
     assert.equal(health.status, 200);
-    assert.equal(health.json.version, '1.6.0');
+    assert.equal(health.json.version, '1.7.0');
 
     // 2. Register local admin
     const reg = await admin.request('/api/auth/register', {
@@ -769,6 +770,107 @@ test('v1.6 multi-identity: same-email auto-merge, manual OIDC linking, and safe 
         }),
       /本地管理员兜底账号不支持绑定/,
     );
+  } finally {
+    srv.server.close();
+    database.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.7 image cache: TTL expiry, LRU cap, admin stats & manual clear', async () => {
+  const tempDir = createTempDir();
+  const posterDir = path.join(tempDir, 'posters');
+  fs.mkdirSync(posterDir, { recursive: true });
+
+  const config: AppConfig = {
+    port: 0,
+    host: '127.0.0.1',
+    dataDir: tempDir,
+    dbPath: path.join(tempDir, 'cache.db'),
+    posterDir,
+    publicUrl: 'https://watch.example.com',
+    appSecret: 'unit-test-secret-value-at-least-32-chars',
+    cookieSecure: 'auto',
+    defaultSyncIntervalMinutes: 10,
+    allowLocalAuthEnv: true,
+    tmdbApiKeyEnv: '',
+    envOidcDefaults: {},
+  };
+
+  const database = new AppDatabase(config.dbPath);
+  const app = createApp(database, config);
+  const srv = await startServer(app);
+
+  try {
+    const admin = new CookieJarClient(srv.baseUrl);
+    const reg = await admin.request('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'admin', password: 'password123' }),
+    });
+    assert.equal(reg.status, 201);
+
+    // Seed two fake cached images: one 10 days old (expired), one 1 day old (fresh)
+    const oldFile = '111111111111111111111111.jpg';
+    const freshFile = '222222222222222222222222.jpg';
+    const oldPath = path.join(posterDir, oldFile);
+    const freshPath = path.join(posterDir, freshFile);
+    fs.writeFileSync(oldPath, Buffer.alloc(4096, 1));
+    fs.writeFileSync(freshPath, Buffer.alloc(2048, 2));
+
+    const nowMs = Date.now();
+    const tenDaysAgo = new Date(nowMs - 10 * 86_400_000);
+    const oneDayAgo = new Date(nowMs - 1 * 86_400_000);
+    fs.utimesSync(oldPath, tenDaysAgo, tenDaysAgo);
+    fs.utimesSync(freshPath, oneDayAgo, oneDayAgo);
+
+    // Insert a media_items row pointing to oldFile (with poster_source_json intact)
+    database.db
+      .prepare(`
+        INSERT INTO media_items (canonical_key, media_type, title, poster_path, poster_source_json)
+        VALUES ('movie:cachetest', 'movie', 'Cache Test', ?, '{"serverId":1}')
+      `)
+      .run(oldFile);
+
+    // Check admin stats before cleanup
+    const statsBefore = await admin.request('/api/auth/admin/image-cache');
+    assert.equal(statsBefore.status, 200);
+    assert.equal(statsBefore.json.fileCount, 2);
+    assert.equal(statsBefore.json.totalBytes, 6144);
+    assert.equal(statsBefore.json.ttlDays, 7);
+    assert.equal(statsBefore.json.maxMb, 200);
+
+    // Run normal TTL cleanup -> deletes oldFile, keeps freshFile, clears stale poster_path in DB
+    const res = await cleanupImageCache(database, config, { nowMs });
+    assert.equal(res.deletedCount, 1);
+    assert.equal(res.remainingCount, 1);
+    assert.equal(fs.existsSync(oldPath), false);
+    assert.equal(fs.existsSync(freshPath), true);
+
+    const mediaRow = database.db
+      .prepare("SELECT poster_path, poster_source_json FROM media_items WHERE canonical_key = 'movie:cachetest'")
+      .get() as { poster_path: string | null; poster_source_json: string | null };
+    assert.equal(mediaRow.poster_path, null);
+    assert.equal(mediaRow.poster_source_json, '{"serverId":1}');
+
+    // Update TTL via admin settings API
+    const patchRes = await admin.request('/api/auth/admin/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ imageCacheTtlDays: 14 }),
+    });
+    assert.equal(patchRes.status, 200);
+    assert.equal(patchRes.json.imageCacheTtlDays, 14);
+
+    // Clear remaining cache via DELETE /api/auth/admin/image-cache
+    const clearRes = await admin.request('/api/auth/admin/image-cache', { method: 'DELETE' });
+    assert.equal(clearRes.status, 200);
+    assert.equal(clearRes.json.deletedCount, 1);
+    assert.equal(clearRes.json.stats.fileCount, 0);
+    assert.equal(clearRes.json.stats.totalBytes, 0);
+    assert.equal(fs.existsSync(freshPath), false);
+
+    const statsAfter = await getImageCacheStats(database, config);
+    assert.equal(statsAfter.fileCount, 0);
+    assert.equal(statsAfter.ttlDays, 14);
   } finally {
     srv.server.close();
     database.close();
