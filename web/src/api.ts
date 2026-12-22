@@ -201,9 +201,47 @@ export interface TopShowStat {
   posterUrl: string | null;
 }
 
+export interface MonthlyShowRecord {
+  key: string;
+  seriesTitle: string;
+  posterUrl: string | null;
+  episodes: number;
+  minutes: number;
+  activeDays: number;
+  lastWatchedDate: string;
+  episodeRange: string | null;
+}
+
+export interface MonthlyMovieRecord {
+  key: string;
+  title: string;
+  year: number | null;
+  posterUrl: string | null;
+  watches: number;
+  minutes: number;
+  activeDays: number;
+  lastWatchedDate: string;
+}
+
+export interface MonthlyStatsDetailResponse {
+  month: string;
+  summary: {
+    totalWatches: number;
+    totalMinutes: number;
+    activeDays: number;
+    showCount: number;
+    episodeCount: number;
+    movieCount: number;
+    uniqueMovies: number;
+  };
+  shows: MonthlyShowRecord[];
+  movies: MonthlyMovieRecord[];
+}
+
 export interface StatsResponse {
   year: string;
   availableYears: string[];
+  availableMonths: string[];
   totals: {
     totalMinutes: number;
     totalWatches: number;
@@ -448,4 +486,8 @@ export const api = {
   deleteHistory: (id: number) => apiFetch<{ ok: boolean }>(`/api/history/${id}`, { method: 'DELETE' }),
   getStats: (year: string) =>
     apiFetch<StatsResponse>(`/api/stats?year=${encodeURIComponent(year)}&tzOffset=${getLocalTzOffset()}`),
+  getMonthlyStats: (month: string) =>
+    apiFetch<MonthlyStatsDetailResponse>(
+      `/api/stats/month?month=${encodeURIComponent(month)}&tzOffset=${getLocalTzOffset()}`,
+    ),
 };

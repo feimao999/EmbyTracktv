@@ -58,6 +58,35 @@ function calculateLongestStreak(sortedDayKeys: string[]): {
   return { days: bestDays, startDate: bestStart, endDate: bestEnd };
 }
 
+function formatEpisodeRange(
+  episodes: Array<{ seasonNumber: number | null; episodeNumber: number | null }>,
+): string | null {
+  const seen = new Set<string>();
+  const normalized: Array<{ season: number; episode: number }> = [];
+  for (const ep of episodes) {
+    if (ep.episodeNumber === null || ep.episodeNumber === undefined) continue;
+    const season = ep.seasonNumber ?? 0;
+    const episode = ep.episodeNumber;
+    const key = `${season}:${episode}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    normalized.push({ season, episode });
+  }
+  if (normalized.length === 0) return null;
+
+  normalized.sort((a, b) => a.season - b.season || a.episode - b.episode);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const first = normalized[0];
+  const last = normalized[normalized.length - 1];
+  if (normalized.length === 1) {
+    return `S${pad(first.season)}E${pad(first.episode)}`;
+  }
+  if (first.season === last.season) {
+    return `S${pad(first.season)}E${pad(first.episode)}–E${pad(last.episode)}`;
+  }
+  return `S${pad(first.season)}E${pad(first.episode)}–S${pad(last.season)}E${pad(last.episode)}`;
+}
+
 function getDecadeBucket(year: number | null): string | null {
   if (!year || year < 1900) return null;
   if (year >= 2020) return '2020s';
@@ -772,6 +801,8 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       }
     }
 
+    const availableMonths = Array.from(monthMap.keys()).sort((a, b) => b.localeCompare(a));
+
     const monthly = Array.from(monthMap.entries())
       .map(([month, info]) => ({ month, ...info }))
       .sort((a, b) => a.month.localeCompare(b.month))
@@ -793,6 +824,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
     res.json({
       year: yearParam,
       availableYears,
+      availableMonths,
       totals: {
         totalMinutes,
         totalWatches: filtered.length,
@@ -819,6 +851,200 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       topShowsByEpisodes,
       topShowsByMinutes,
       libraries: getUserLibrariesFlat(database, userId),
+    });
+  });
+
+  router.get('/stats/month', requireAuth, (req: AuthedRequest, res) => {
+    const userId = req.user!.id;
+    const tzOffset = parseTzOffset(req.query.tzOffset);
+    const monthParam = String(req.query.month || '').trim();
+
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(monthParam)) {
+      res.status(400).json({ error: '月份格式无效，应为 YYYY-MM' });
+      return;
+    }
+
+    const [yy, mm] = monthParam.split('-').map(Number);
+    const startUtcMs = Date.UTC(yy, mm - 1, 1, 0, 0, 0) - tzOffset * 60_000;
+    const endUtcMs = Date.UTC(yy, mm, 1, 0, 0, 0) - tzOffset * 60_000;
+
+    const rows = database.db
+      .prepare(`
+        SELECT we.id, we.watched_at as watchedAt, we.runtime_minutes as runtimeMinutes,
+               m.id as mediaId, m.media_type as mediaType, m.canonical_key as canonicalKey,
+               m.series_canonical_key as seriesCanonicalKey,
+               m.title, m.series_title as seriesTitle,
+               m.season_number as seasonNumber, m.episode_number as episodeNumber,
+               m.year, m.poster_path as posterPath, m.poster_source_json as posterSourceJson
+        FROM watch_events we
+        LEFT JOIN emby_libraries el ON el.id = we.library_db_id
+        JOIN media_items m ON m.id = we.media_item_id
+        WHERE we.user_id = ?
+          AND we.deleted_at IS NULL
+          AND we.date_known = 1
+          AND ${VISIBLE_LIBRARY_CLAUSE}
+          AND we.watched_at >= ?
+          AND we.watched_at < ?
+        ORDER BY we.watched_at DESC, we.id DESC
+      `)
+      .all(userId, new Date(startUtcMs).toISOString(), new Date(endUtcMs).toISOString()) as Array<{
+      id: number;
+      watchedAt: string;
+      runtimeMinutes: number;
+      mediaId: number;
+      mediaType: 'movie' | 'episode';
+      canonicalKey: string;
+      seriesCanonicalKey: string | null;
+      title: string;
+      seriesTitle: string | null;
+      seasonNumber: number | null;
+      episodeNumber: number | null;
+      year: number | null;
+      posterPath: string | null;
+      posterSourceJson: string | null;
+    }>;
+
+    let totalMinutes = 0;
+    let totalWatches = 0;
+    let episodeCount = 0;
+    let movieCount = 0;
+    const monthActiveDays = new Set<string>();
+
+    const showMap = new Map<
+      string,
+      {
+        key: string;
+        seriesTitle: string;
+        posterUrl: string | null;
+        episodes: number;
+        minutes: number;
+        days: Set<string>;
+        lastWatchedDate: string;
+        episodeNums: Array<{ seasonNumber: number | null; episodeNumber: number | null }>;
+      }
+    >();
+
+    const movieMap = new Map<
+      string,
+      {
+        key: string;
+        title: string;
+        year: number | null;
+        posterUrl: string | null;
+        watches: number;
+        minutes: number;
+        days: Set<string>;
+        lastWatchedDate: string;
+      }
+    >();
+
+    for (const r of rows) {
+      const localDate = toLocalDayKey(r.watchedAt, tzOffset);
+      if (!localDate.startsWith(`${monthParam}-`)) continue;
+
+      const mins = r.runtimeMinutes || 0;
+      totalWatches++;
+      totalMinutes += mins;
+      monthActiveDays.add(localDate);
+      const pUrl = mediaPosterUrl(r as unknown as Record<string, unknown>);
+
+      if (r.mediaType === 'episode') {
+        episodeCount++;
+        const skey = r.seriesCanonicalKey || r.seriesTitle || r.title;
+        let cur = showMap.get(skey);
+        if (!cur) {
+          cur = {
+            key: skey,
+            seriesTitle: r.seriesTitle || r.title,
+            posterUrl: pUrl,
+            episodes: 0,
+            minutes: 0,
+            days: new Set<string>(),
+            lastWatchedDate: localDate,
+            episodeNums: [],
+          };
+          showMap.set(skey, cur);
+        }
+        cur.episodes++;
+        cur.minutes += mins;
+        cur.days.add(localDate);
+        if (localDate > cur.lastWatchedDate) cur.lastWatchedDate = localDate;
+        if (!cur.posterUrl && pUrl) cur.posterUrl = pUrl;
+        cur.episodeNums.push({ seasonNumber: r.seasonNumber, episodeNumber: r.episodeNumber });
+      } else {
+        movieCount++;
+        const mkey = r.canonicalKey || r.title;
+        let cur = movieMap.get(mkey);
+        if (!cur) {
+          cur = {
+            key: mkey,
+            title: r.title,
+            year: r.year,
+            posterUrl: pUrl,
+            watches: 0,
+            minutes: 0,
+            days: new Set<string>(),
+            lastWatchedDate: localDate,
+          };
+          movieMap.set(mkey, cur);
+        }
+        cur.watches++;
+        cur.minutes += mins;
+        cur.days.add(localDate);
+        if (localDate > cur.lastWatchedDate) cur.lastWatchedDate = localDate;
+        if (!cur.posterUrl && pUrl) cur.posterUrl = pUrl;
+      }
+    }
+
+    const shows = Array.from(showMap.values())
+      .map((s) => ({
+        key: s.key,
+        seriesTitle: s.seriesTitle,
+        posterUrl: s.posterUrl,
+        episodes: s.episodes,
+        minutes: s.minutes,
+        activeDays: s.days.size,
+        lastWatchedDate: s.lastWatchedDate,
+        episodeRange: formatEpisodeRange(s.episodeNums),
+      }))
+      .sort(
+        (a, b) =>
+          b.episodes - a.episodes ||
+          b.minutes - a.minutes ||
+          b.lastWatchedDate.localeCompare(a.lastWatchedDate),
+      );
+
+    const movies = Array.from(movieMap.values())
+      .map((m) => ({
+        key: m.key,
+        title: m.title,
+        year: m.year,
+        posterUrl: m.posterUrl,
+        watches: m.watches,
+        minutes: m.minutes,
+        activeDays: m.days.size,
+        lastWatchedDate: m.lastWatchedDate,
+      }))
+      .sort(
+        (a, b) =>
+          b.lastWatchedDate.localeCompare(a.lastWatchedDate) ||
+          b.minutes - a.minutes ||
+          a.title.localeCompare(b.title),
+      );
+
+    res.json({
+      month: monthParam,
+      summary: {
+        totalWatches,
+        totalMinutes,
+        activeDays: monthActiveDays.size,
+        showCount: shows.length,
+        episodeCount,
+        movieCount,
+        uniqueMovies: movies.length,
+      },
+      shows,
+      movies,
     });
   });
 

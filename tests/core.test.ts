@@ -317,7 +317,7 @@ test('end-to-end v1.3: 10m default sync, no history import, server edit, user de
     // 1. Health & version check
     const health = await admin.request('/api/health');
     assert.equal(health.status, 200);
-    assert.equal(health.json.version, '1.7.0');
+    assert.equal(health.json.version, '1.8.0');
 
     // 2. Register local admin
     const reg = await admin.request('/api/auth/register', {
@@ -871,6 +871,130 @@ test('v1.7 image cache: TTL expiry, LRU cap, admin stats & manual clear', async 
     const statsAfter = await getImageCacheStats(database, config);
     assert.equal(statsAfter.fileCount, 0);
     assert.equal(statsAfter.ttlDays, 14);
+  } finally {
+    srv.server.close();
+    database.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('monthly watch records: /api/stats availableMonths & /api/stats/month aggregation, activeDays, ranges & tz boundary', async () => {
+  const tempDir = createTempDir();
+  const posterDir = path.join(tempDir, 'posters');
+  fs.mkdirSync(posterDir, { recursive: true });
+
+  const config: AppConfig = {
+    port: 0,
+    host: '127.0.0.1',
+    dataDir: tempDir,
+    dbPath: path.join(tempDir, 'monthly.db'),
+    posterDir,
+    publicUrl: 'https://watch.example.com',
+    appSecret: 'unit-test-secret-value-at-least-32-chars',
+    cookieSecure: 'auto',
+    defaultSyncIntervalMinutes: 10,
+    allowLocalAuthEnv: true,
+    tmdbApiKeyEnv: '',
+    envOidcDefaults: {},
+  };
+
+  const database = new AppDatabase(config.dbPath);
+  const app = createApp(database, config);
+  const srv = await startServer(app);
+
+  try {
+    const client = new CookieJarClient(srv.baseUrl);
+    const reg = await client.request('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'admin', password: 'password123' }),
+    });
+    assert.equal(reg.status, 201);
+    const userId = reg.json.user.id;
+
+    const insertMedia = database.db.prepare(`
+      INSERT INTO media_items (canonical_key, series_canonical_key, media_type, title, series_title, season_number, episode_number, year, runtime_minutes)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    const ep1 = Number(
+      insertMedia.run('ep:bb:s1e1', 'series:bb', 'episode', 'Pilot', '绝命毒师', 1, 1, 2008, 58).lastInsertRowid,
+    );
+    const ep2 = Number(
+      insertMedia.run('ep:bb:s1e2', 'series:bb', 'episode', 'Cat', '绝命毒师', 1, 2, 2008, 48).lastInsertRowid,
+    );
+    const ep3 = Number(
+      insertMedia.run('ep:bb:s1e3', 'series:bb', 'episode', 'Bag', '绝命毒师', 1, 3, 2008, 48).lastInsertRowid,
+    );
+    const epNov = Number(
+      insertMedia.run('ep:bb:s2e1', 'series:bb', 'episode', 'Seven', '绝命毒师', 2, 1, 2009, 47).lastInsertRowid,
+    );
+    const mov1 = Number(
+      insertMedia.run('movie:inception', null, 'movie', '盗梦空间', null, null, null, 2010, 148).lastInsertRowid,
+    );
+
+    const insertWatch = database.db.prepare(`
+      INSERT INTO watch_events (user_id, media_item_id, server_name, library_name, watched_at, date_known, runtime_minutes, source, deleted_at)
+      VALUES (?, ?, 'NAS', '媒体库', ?, ?, ?, 'emby_poll', ?)
+    `);
+
+    // 2026-12 in UTC+8 (tzOffset=480):
+    // 2026-11-30T17:30:00.000Z => 2026-12-01 01:30 +08:00 (Dec day 1)
+    insertWatch.run(userId, ep1, '2026-11-30T17:30:00.000Z', 1, 58, null);
+    // Same local day (Dec day 1): 2026-12-01 14:00 +08:00
+    insertWatch.run(userId, ep2, '2026-12-01T06:00:00.000Z', 1, 48, null);
+    // Second local day (Dec day 5): 2026-12-05 21:00 +08:00
+    insertWatch.run(userId, ep3, '2026-12-05T13:00:00.000Z', 1, 48, null);
+    // Movie on Dec day 5 (same active day as ep3 -> month activeDays should be 2!)
+    insertWatch.run(userId, mov1, '2026-12-05T15:00:00.000Z', 1, 148, null);
+    // Soft-deleted & date_known=0 records must be excluded
+    insertWatch.run(userId, ep3, '2026-12-06T12:00:00.000Z', 1, 48, '2026-12-06T13:00:00.000Z');
+    insertWatch.run(userId, ep3, '2026-12-07T12:00:00.000Z', 0, 48, null);
+
+    // 2026-11 in UTC+8:
+    insertWatch.run(userId, epNov, '2026-11-15T12:00:00.000Z', 1, 47, null);
+
+    // 1. /api/stats exposes availableMonths descending
+    const stats = await client.request('/api/stats?year=all&tzOffset=480');
+    assert.equal(stats.status, 200);
+    assert.deepEqual(stats.json.availableMonths, ['2026-12', '2026-11']);
+
+    // 2. /api/stats/month for 2026-12
+    const dec = await client.request('/api/stats/month?month=2026-12&tzOffset=480');
+    assert.equal(dec.status, 200);
+    assert.equal(dec.json.month, '2026-12');
+    assert.equal(dec.json.summary.activeDays, 2);
+    assert.equal(dec.json.summary.showCount, 1);
+    assert.equal(dec.json.summary.episodeCount, 3);
+    assert.equal(dec.json.summary.uniqueMovies, 1);
+    assert.equal(dec.json.summary.movieCount, 1);
+    assert.equal(dec.json.summary.totalMinutes, 58 + 48 + 48 + 148);
+
+    assert.equal(dec.json.shows.length, 1);
+    assert.equal(dec.json.shows[0].seriesTitle, '绝命毒师');
+    assert.equal(dec.json.shows[0].episodes, 3);
+    assert.equal(dec.json.shows[0].activeDays, 2);
+    assert.equal(dec.json.shows[0].minutes, 154);
+    assert.equal(dec.json.shows[0].episodeRange, 'S01E01–E03');
+    assert.equal(dec.json.shows[0].lastWatchedDate, '2026-12-05');
+
+    assert.equal(dec.json.movies.length, 1);
+    assert.equal(dec.json.movies[0].title, '盗梦空间');
+    assert.equal(dec.json.movies[0].activeDays, 1);
+    assert.equal(dec.json.movies[0].watches, 1);
+    assert.equal(dec.json.movies[0].year, 2010);
+
+    // 3. /api/stats/month for 2026-11 does NOT include 2026-11-30T17:30Z (which is Dec 1 in UTC+8)
+    const nov = await client.request('/api/stats/month?month=2026-11&tzOffset=480');
+    assert.equal(nov.status, 200);
+    assert.equal(nov.json.summary.activeDays, 1);
+    assert.equal(nov.json.shows.length, 1);
+    assert.equal(nov.json.shows[0].episodes, 1);
+    assert.equal(nov.json.shows[0].episodeRange, 'S02E01');
+    assert.equal(nov.json.movies.length, 0);
+
+    // 4. Invalid month rejected with 400
+    const bad = await client.request('/api/stats/month?month=2026-13&tzOffset=480');
+    assert.equal(bad.status, 400);
   } finally {
     srv.server.close();
     database.close();

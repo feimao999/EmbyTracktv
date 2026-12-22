@@ -1006,6 +1006,26 @@ button {
   gap: 0.6rem;
 }
 
+.monthly-records-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.monthly-records-summary {
+  margin: 0 0 0.85rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.5rem;
+  font-size: 0.84rem;
+  color: var(--text-muted);
+}
+
+.monthly-range-tag {
+  font-variant-numeric: tabular-nums;
+}
+
 .rank-num {
   inline-size: 22px;
   text-align: center;

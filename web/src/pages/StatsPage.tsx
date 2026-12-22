@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Award,
   BarChart3,
   Calendar,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Film,
   Flame,
@@ -13,10 +15,16 @@ import {
   Tv,
   Zap,
 } from 'lucide-react';
-import { api, formatDuration, StatsResponse } from '../api';
+import { api, formatDuration, MonthlyStatsDetailResponse, StatsResponse } from '../api';
 
 interface StatsPageProps {
   refreshSignal: number;
+}
+
+function formatMonthLabel(ym: string): string {
+  const [y, m] = ym.split('-');
+  if (!y || !m) return ym;
+  return `${y}年${Number(m)}月`;
 }
 
 export function StatsPage({ refreshSignal }: StatsPageProps) {
@@ -24,6 +32,10 @@ export function StatsPage({ refreshSignal }: StatsPageProps) {
   const [showRankMode, setShowRankMode] = useState<'episodes' | 'minutes'>('episodes');
   const [data, setData] = useState<StatsResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [selectedMonth, setSelectedMonth] = useState('');
+  const [monthlyMediaType, setMonthlyMediaType] = useState<'episode' | 'movie' | 'all'>('episode');
+  const [monthDetail, setMonthDetail] = useState<MonthlyStatsDetailResponse | null>(null);
+  const [monthLoading, setMonthLoading] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -38,6 +50,67 @@ export function StatsPage({ refreshSignal }: StatsPageProps) {
   useEffect(() => {
     void load();
   }, [load, refreshSignal]);
+
+  const availableMonths = useMemo(() => data?.availableMonths ?? [], [data]);
+
+  useEffect(() => {
+    if (availableMonths.length === 0) {
+      setSelectedMonth('');
+      setMonthDetail(null);
+      return;
+    }
+    setSelectedMonth((prev) => (prev && availableMonths.includes(prev) ? prev : availableMonths[0]));
+  }, [availableMonths]);
+
+  useEffect(() => {
+    if (!selectedMonth) {
+      setMonthDetail(null);
+      return;
+    }
+    let cancelled = false;
+    setMonthLoading(true);
+    api
+      .getMonthlyStats(selectedMonth)
+      .then((res) => {
+        if (!cancelled) setMonthDetail(res);
+      })
+      .catch(() => {
+        if (!cancelled) setMonthDetail(null);
+      })
+      .finally(() => {
+        if (!cancelled) setMonthLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedMonth, refreshSignal]);
+
+  const selectedMonthIdx = availableMonths.indexOf(selectedMonth);
+  const canGoPrevMonth = selectedMonthIdx >= 0 && selectedMonthIdx < availableMonths.length - 1;
+  const canGoNextMonth = selectedMonthIdx > 0;
+
+  const monthlyAllItems = useMemo(() => {
+    if (!monthDetail) return [];
+    const items: Array<
+      | { kind: 'show'; sortDate: string; minutes: number; show: MonthlyStatsDetailResponse['shows'][number] }
+      | { kind: 'movie'; sortDate: string; minutes: number; movie: MonthlyStatsDetailResponse['movies'][number] }
+    > = [
+      ...monthDetail.shows.map((show) => ({
+        kind: 'show' as const,
+        sortDate: show.lastWatchedDate,
+        minutes: show.minutes,
+        show,
+      })),
+      ...monthDetail.movies.map((movie) => ({
+        kind: 'movie' as const,
+        sortDate: movie.lastWatchedDate,
+        minutes: movie.minutes,
+        movie,
+      })),
+    ];
+    items.sort((a, b) => b.sortDate.localeCompare(a.sortDate) || b.minutes - a.minutes);
+    return items;
+  }, [monthDetail]);
 
   if (loading && !data) {
     return <div className="empty-state">正在计算统计数据...</div>;
@@ -290,6 +363,221 @@ export function StatsPage({ refreshSignal }: StatsPageProps) {
           )}
         </section>
       </div>
+
+      {/* Monthly Watch Records (Standalone Card) */}
+      <section className="card section" aria-label="月度观影记录">
+        <div className="section-header" style={{ marginBlockEnd: '0.65rem' }}>
+          <h2 className="section-title">
+            <Calendar size={18} /> 月度观影记录
+          </h2>
+          {availableMonths.length > 0 && (
+            <div className="monthly-records-controls">
+              <div className="year-stepper" role="group" aria-label="切换月份">
+                <button
+                  type="button"
+                  className="btn btn-icon btn-sm"
+                  aria-label="上一个月"
+                  disabled={!canGoPrevMonth}
+                  onClick={() => canGoPrevMonth && setSelectedMonth(availableMonths[selectedMonthIdx + 1])}
+                >
+                  <ChevronLeft size={16} />
+                </button>
+                <select
+                  aria-label="选择统计月份"
+                  className="select year-select"
+                  value={selectedMonth}
+                  onChange={(e) => setSelectedMonth(e.target.value)}
+                >
+                  {availableMonths.map((m) => (
+                    <option key={m} value={m}>
+                      {formatMonthLabel(m)}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-icon btn-sm"
+                  aria-label="下一个月"
+                  disabled={!canGoNextMonth}
+                  onClick={() => canGoNextMonth && setSelectedMonth(availableMonths[selectedMonthIdx - 1])}
+                >
+                  <ChevronRight size={16} />
+                </button>
+              </div>
+
+              <div className="segment-pills" role="group" aria-label="月度记录类型筛选">
+                <button
+                  type="button"
+                  className="segment-pill"
+                  aria-pressed={monthlyMediaType === 'episode'}
+                  onClick={() => setMonthlyMediaType('episode')}
+                >
+                  剧集{monthDetail ? ` ${monthDetail.summary.showCount}` : ''}
+                </button>
+                <button
+                  type="button"
+                  className="segment-pill"
+                  aria-pressed={monthlyMediaType === 'movie'}
+                  onClick={() => setMonthlyMediaType('movie')}
+                >
+                  电影{monthDetail ? ` ${monthDetail.summary.uniqueMovies}` : ''}
+                </button>
+                <button
+                  type="button"
+                  className="segment-pill"
+                  aria-pressed={monthlyMediaType === 'all'}
+                  onClick={() => setMonthlyMediaType('all')}
+                >
+                  全部
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {availableMonths.length === 0 ? (
+          <p className="muted">暂无按月观影记录</p>
+        ) : (
+          <>
+            {monthDetail && (
+              <p className="monthly-records-summary">
+                <span>活跃 {monthDetail.summary.activeDays} 天</span>
+                <span>
+                  · 剧集 {monthDetail.summary.showCount} 部（{monthDetail.summary.episodeCount} 集）
+                </span>
+                <span>· 电影 {monthDetail.summary.uniqueMovies} 部</span>
+                <span>· 共 {formatDuration(monthDetail.summary.totalMinutes)}</span>
+              </p>
+            )}
+
+            {monthLoading && !monthDetail ? (
+              <p className="muted">正在加载月度记录...</p>
+            ) : !monthDetail ? (
+              <p className="muted">加载月度记录失败，请稍后重试</p>
+            ) : (
+              <div style={{ opacity: monthLoading ? 0.6 : 1, transition: 'opacity 0.15s' }}>
+                {monthlyMediaType === 'episode' &&
+                  (monthDetail.shows.length === 0 ? (
+                    <p className="muted">该月暂无剧集观看记录</p>
+                  ) : (
+                    <div className="top-shows-grid">
+                      {monthDetail.shows.map((show) => (
+                        <div key={show.key} className="timeline-item" style={{ padding: '0.55rem 0.7rem' }}>
+                          <div className="timeline-thumb" style={{ inlineSize: 38 }}>
+                            {show.posterUrl ? <img src={show.posterUrl} alt="" loading="lazy" /> : <Tv size={15} />}
+                          </div>
+                          <div className="timeline-info">
+                            <div className="timeline-title-row">
+                              <span className="timeline-title" style={{ fontSize: '0.9rem' }}>
+                                {show.seriesTitle}
+                              </span>
+                              {show.episodeRange && (
+                                <span className="tag tag-accent monthly-range-tag">{show.episodeRange}</span>
+                              )}
+                            </div>
+                            <div className="timeline-meta">
+                              <span>看了 {show.activeDays} 天</span>
+                              <span>· {show.episodes} 集</span>
+                              <span>· {formatDuration(show.minutes)}</span>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+
+                {monthlyMediaType === 'movie' &&
+                  (monthDetail.movies.length === 0 ? (
+                    <p className="muted">该月暂无电影观看记录</p>
+                  ) : (
+                    <div className="top-shows-grid">
+                      {monthDetail.movies.map((movie) => (
+                        <div key={movie.key} className="timeline-item" style={{ padding: '0.55rem 0.7rem' }}>
+                          <div className="timeline-thumb" style={{ inlineSize: 38 }}>
+                            {movie.posterUrl ? <img src={movie.posterUrl} alt="" loading="lazy" /> : <Film size={15} />}
+                          </div>
+                          <div className="timeline-info">
+                            <div className="timeline-title-row">
+                              <span className="timeline-title" style={{ fontSize: '0.9rem' }}>
+                                {movie.title}
+                              </span>
+                              {movie.year && <span className="tag">{movie.year}</span>}
+                            </div>
+                            <div className="timeline-meta">
+                              <span>看了 {movie.activeDays} 天</span>
+                              {movie.watches > 1 && <span>· {movie.watches} 次</span>}
+                              <span>· {formatDuration(movie.minutes)}</span>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+
+                {monthlyMediaType === 'all' &&
+                  (monthlyAllItems.length === 0 ? (
+                    <p className="muted">该月暂无观影记录</p>
+                  ) : (
+                    <div className="top-shows-grid">
+                      {monthlyAllItems.map((entry) =>
+                        entry.kind === 'show' ? (
+                          <div key={`show-${entry.show.key}`} className="timeline-item" style={{ padding: '0.55rem 0.7rem' }}>
+                            <div className="timeline-thumb" style={{ inlineSize: 38 }}>
+                              {entry.show.posterUrl ? (
+                                <img src={entry.show.posterUrl} alt="" loading="lazy" />
+                              ) : (
+                                <Tv size={15} />
+                              )}
+                            </div>
+                            <div className="timeline-info">
+                              <div className="timeline-title-row">
+                                <span className="timeline-title" style={{ fontSize: '0.9rem' }}>
+                                  {entry.show.seriesTitle}
+                                </span>
+                                {entry.show.episodeRange && (
+                                  <span className="tag tag-accent monthly-range-tag">{entry.show.episodeRange}</span>
+                                )}
+                              </div>
+                              <div className="timeline-meta">
+                                <span>看了 {entry.show.activeDays} 天</span>
+                                <span>· {entry.show.episodes} 集</span>
+                                <span>· {formatDuration(entry.show.minutes)}</span>
+                              </div>
+                            </div>
+                          </div>
+                        ) : (
+                          <div key={`movie-${entry.movie.key}`} className="timeline-item" style={{ padding: '0.55rem 0.7rem' }}>
+                            <div className="timeline-thumb" style={{ inlineSize: 38 }}>
+                              {entry.movie.posterUrl ? (
+                                <img src={entry.movie.posterUrl} alt="" loading="lazy" />
+                              ) : (
+                                <Film size={15} />
+                              )}
+                            </div>
+                            <div className="timeline-info">
+                              <div className="timeline-title-row">
+                                <span className="timeline-title" style={{ fontSize: '0.9rem' }}>
+                                  {entry.movie.title}
+                                </span>
+                                <span className="tag">电影</span>
+                                {entry.movie.year && <span className="tag">{entry.movie.year}</span>}
+                              </div>
+                              <div className="timeline-meta">
+                                <span>看了 {entry.movie.activeDays} 天</span>
+                                {entry.movie.watches > 1 && <span>· {entry.movie.watches} 次</span>}
+                                <span>· {formatDuration(entry.movie.minutes)}</span>
+                              </div>
+                            </div>
+                          </div>
+                        ),
+                      )}
+                    </div>
+                  ))}
+              </div>
+            )}
+          </>
+        )}
+      </section>
 
       {/* Top 10 Shows with Episodes / Minutes toggle */}
       <section className="card">
