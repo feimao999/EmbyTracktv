@@ -5,6 +5,7 @@ import {
   Eye,
   EyeOff,
   HardDrive,
+  Image as ImageIcon,
   Link2,
   LogOut,
   Pencil,
@@ -24,6 +25,7 @@ import {
   EmbyServerInfo,
   formatDateTime,
   ImageCacheStats,
+  ImageSourcePriority,
   LibraryInfo,
   UserProfile,
 } from '../api';
@@ -133,6 +135,7 @@ export function SettingsPage({
   const [oidcMsg, setOidcMsg] = useState<InlineMsg>(null);
   const [oidcModalMsg, setOidcModalMsg] = useState<InlineMsg>(null);
   const [policyMsg, setPolicyMsg] = useState<InlineMsg>(null);
+  const [tmdbMsg, setTmdbMsg] = useState<InlineMsg>(null);
   const [cacheMsg, setCacheMsg] = useState<InlineMsg>(null);
   const [usersMsg, setUsersMsg] = useState<InlineMsg>(null);
 
@@ -197,6 +200,13 @@ export function SettingsPage({
   );
   const [savingCache, setSavingCache] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
+  const [tmdbApiKeyInput, setTmdbApiKeyInput] = useState('');
+  const [showTmdbKey, setShowTmdbKey] = useState(false);
+  const [imageSourcePriority, setImageSourcePriority] = useState<ImageSourcePriority>(
+    adminSettings?.tmdb?.imageSourcePriority ?? 'tmdb_first',
+  );
+  const [savingTmdb, setSavingTmdb] = useState(false);
+  const [testingTmdb, setTestingTmdb] = useState(false);
 
   const [authkEnabled, setAuthkEnabled] = useState(adminSettings?.authentik.enabled ?? false);
   const [authkAllowReg, setAuthkAllowReg] = useState(adminSettings?.authentik.allowRegister ?? true);
@@ -215,6 +225,9 @@ export function SettingsPage({
     if (!adminSettings) return;
     setGlobalSyncInterval(String(adminSettings.syncIntervalMinutes ?? 10));
     setCacheTtlDays(String(adminSettings.imageCacheTtlDays ?? 7));
+    if (adminSettings.tmdb) {
+      setImageSourcePriority(adminSettings.tmdb.imageSourcePriority);
+    }
     setAuthkEnabled(adminSettings.authentik.enabled);
     setAuthkAllowReg(adminSettings.authentik.allowRegister);
     setAuthkName(adminSettings.authentik.name);
@@ -621,6 +634,68 @@ export function SettingsPage({
     }
   };
 
+  const handleSaveTmdb = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingTmdb(true);
+    setTmdbMsg(null);
+    try {
+      const updated = await api.updateAdminSettings({
+        tmdb: {
+          apiKey: tmdbApiKeyInput.trim() || undefined,
+          imageSourcePriority,
+        },
+      });
+      setTmdbApiKeyInput('');
+      onAdminUpdated(updated);
+      onDataChanged();
+      setTmdbMsg({
+        type: 'info',
+        text: 'TMDB 海报源配置已保存并立即生效！',
+      });
+    } catch (err) {
+      setTmdbMsg({ type: 'error', text: err instanceof Error ? err.message : '保存失败' });
+    } finally {
+      setSavingTmdb(false);
+    }
+  };
+
+  const handleTestTmdb = async () => {
+    setTestingTmdb(true);
+    setTmdbMsg(null);
+    try {
+      await api.testTmdbApiKey(tmdbApiKeyInput.trim() || undefined);
+      setTmdbMsg({ type: 'info', text: 'TMDB API 连接测试通过，可正常拉取海报与剧照！' });
+    } catch (err) {
+      setTmdbMsg({ type: 'error', text: err instanceof Error ? err.message : 'TMDB 连接测试失败' });
+    } finally {
+      setTestingTmdb(false);
+    }
+  };
+
+  const handleClearTmdbKey = async () => {
+    setSavingTmdb(true);
+    setTmdbMsg(null);
+    try {
+      const updated = await api.updateAdminSettings({
+        tmdb: { clearApiKey: true },
+      });
+      setTmdbApiKeyInput('');
+      onAdminUpdated(updated);
+      onDataChanged();
+      setTmdbMsg({
+        type: 'info',
+        text:
+          updated.tmdb?.keySource === 'env'
+            ? '已清除网页保存的 Key，当前回退使用环境变量 TMDB_API_KEY。'
+            : '已清除 TMDB API Key，当前仅从 Emby 拉取图片。',
+      });
+    } catch (err) {
+      setTmdbMsg({ type: 'error', text: err instanceof Error ? err.message : '清除失败' });
+    } finally {
+      setSavingTmdb(false);
+    }
+  };
+
   const handleToggleUserAdmin = async (u: UserProfile) => {
     setUsersMsg(null);
     try {
@@ -951,13 +1026,117 @@ export function SettingsPage({
             </form>
           </section>
 
+          {/* TMDB Poster Source Configuration */}
+          <section className="card">
+            <div className="section-header" style={{ marginBlockEnd: '0.5rem' }}>
+              <h2 className="section-title">
+                <ImageIcon size={18} /> 管理员设置 · TMDB 海报源
+              </h2>
+              <span className={`tag ${adminSettings.tmdb?.hasApiKey ? 'tag-accent' : ''}`}>
+                {adminSettings.tmdb?.keySource === 'db'
+                  ? '已配置（网页设置）'
+                  : adminSettings.tmdb?.keySource === 'env'
+                    ? '已配置（环境变量）'
+                    : '未配置'}
+              </span>
+            </div>
+            <p className="muted" style={{ margin: '0 0 0.85rem', fontSize: '0.86rem' }}>
+              接入 TMDB API 后，即使看完的视频已从 Emby 删除或移动路径，观影历史也能直接按需从 TMDB 拉取海报与单集剧照；缓存与自动清理策略完全与 Emby 图片共用。
+            </p>
+
+            <form onSubmit={handleSaveTmdb} className="form-stack">
+              <div className="field" style={{ maxInlineSize: '520px' }}>
+                <label htmlFor="admin-tmdb-key">
+                  TMDB API Key（支持 v3 API Key 或 v4 Read Access Token）
+                </label>
+                <div className="input-row">
+                  <input
+                    id="admin-tmdb-key"
+                    type={showTmdbKey ? 'text' : 'password'}
+                    className="input"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    value={tmdbApiKeyInput}
+                    onChange={(e) => setTmdbApiKeyInput(e.target.value)}
+                    placeholder={
+                      adminSettings.tmdb?.hasApiKey
+                        ? '已保存（留空则保持当前 Key 不变）'
+                        : '输入 TMDB API Key 或 Read Access Token'
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-icon"
+                    aria-pressed={showTmdbKey}
+                    aria-label={showTmdbKey ? '隐藏 TMDB Key' : '显示 TMDB Key'}
+                    onClick={() => setShowTmdbKey((v) => !v)}
+                  >
+                    {showTmdbKey ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+              </div>
+
+              <fieldset style={{ border: 'none', padding: 0, margin: 0 }}>
+                <legend style={{ fontWeight: 600, fontSize: '0.86rem', marginBlockEnd: '0.45rem' }}>
+                  图片来源优先级（仅在已配置 TMDB Key 时生效）
+                </legend>
+                <div className="form-stack" style={{ gap: '0.45rem' }}>
+                  <label className="checkbox-row">
+                    <input
+                      type="radio"
+                      name="imageSourcePriority"
+                      checked={imageSourcePriority === 'tmdb_first'}
+                      onChange={() => setImageSourcePriority('tmdb_first')}
+                    />
+                    <span>TMDB 优先（推荐：优先从 TMDB 按需拉取，删片不影响历史海报；TMDB 缺图再回退 Emby）</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="radio"
+                      name="imageSourcePriority"
+                      checked={imageSourcePriority === 'emby_first'}
+                      onChange={() => setImageSourcePriority('emby_first')}
+                    />
+                    <span>Emby 优先（Emby 无图或视频已删除时自动回退 TMDB）</span>
+                  </label>
+                </div>
+              </fieldset>
+
+              <div className="action-row">
+                <button type="submit" className="btn btn-primary" disabled={savingTmdb}>
+                  {savingTmdb ? '保存中...' : '保存 TMDB 配置'}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={testingTmdb || (!tmdbApiKeyInput.trim() && !adminSettings.tmdb?.hasApiKey)}
+                  onClick={() => void handleTestTmdb()}
+                >
+                  {testingTmdb ? '测试中...' : '测试连接'}
+                </button>
+                {adminSettings.tmdb?.keySource === 'db' && (
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    disabled={savingTmdb}
+                    onClick={() => void handleClearTmdbKey()}
+                  >
+                    清除网页 Key
+                  </button>
+                )}
+                <InlineFeedback msg={tmdbMsg} />
+              </div>
+            </form>
+          </section>
+
           {/* Image Cache Management */}
           <section className="card">
             <h2 className="section-title" style={{ marginBlockEnd: '0.5rem' }}>
               <HardDrive size={18} /> 管理员设置 · 图片缓存管理
             </h2>
             <p className="muted" style={{ margin: '0 0 0.85rem', fontSize: '0.86rem' }}>
-              后台定时轮询不会下载图片，仅在打开网页浏览时按需缓存压缩小图；被清理的旧图在下次翻阅历史时会自动从 Emby 重新拉取。
+              无论是 TMDB 还是 Emby，后台定时轮询都不会批量下载图片，仅在打开网页浏览时按需缓存压缩小图；长时间未访问的旧图会自动清理释放磁盘，下次翻阅历史时再按需重新拉取。
             </p>
 
             <div className="server-card" style={{ marginBlockEnd: '0.9rem' }}>

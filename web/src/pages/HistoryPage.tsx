@@ -22,6 +22,7 @@ import {
   WatchEventItem,
 } from '../api';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { MediaImage } from '../components/MediaImage';
 import { YearCalendar } from '../components/YearCalendar';
 
 interface HistoryPageProps {
@@ -328,7 +329,6 @@ export function HistoryPage({ refreshSignal, onDataChanged }: HistoryPageProps) 
 
                 <div className="history-card-grid">
                   {g.items.map((ev) => {
-                    const imgSrc = ev.backdropUrl || ev.posterUrl;
                     const primaryTitle =
                       ev.mediaType === 'episode' ? ev.seriesTitle || ev.title : ev.title;
                     const epCn = formatEpisodeCn(ev.seasonNumber, ev.episodeNumber);
@@ -340,14 +340,17 @@ export function HistoryPage({ refreshSignal, onDataChanged }: HistoryPageProps) 
                     return (
                       <article key={ev.id} className="history-card">
                         <div className="still-box">
-                          {imgSrc ? (
-                            <img src={imgSrc} alt={primaryTitle} loading="lazy" />
-                          ) : (
-                            <div className="poster-fallback">
-                              {ev.mediaType === 'movie' ? <Film size={24} /> : <Tv size={24} />}
-                              <span>{primaryTitle}</span>
-                            </div>
-                          )}
+                          <MediaImage
+                            src={ev.backdropUrl}
+                            fallbackSrc={ev.posterUrl}
+                            alt={primaryTitle}
+                            fallback={
+                              <div className="poster-fallback">
+                                {ev.mediaType === 'movie' ? <Film size={24} /> : <Tv size={24} />}
+                                <span>{primaryTitle}</span>
+                              </div>
+                            }
+                          />
 
                           <span className="still-badge">
                             {parsed ? `${parsed.badge} ` : ''}

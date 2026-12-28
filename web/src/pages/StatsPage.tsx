@@ -16,6 +16,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { api, formatDuration, MonthlyStatsDetailResponse, StatsResponse } from '../api';
+import { MediaImage } from '../components/MediaImage';
 
 interface StatsPageProps {
   refreshSignal: number;
@@ -464,7 +465,7 @@ export function StatsPage({ refreshSignal }: StatsPageProps) {
                       {monthDetail.shows.map((show) => (
                         <div key={show.key} className="timeline-item" style={{ padding: '0.55rem 0.7rem' }}>
                           <div className="timeline-thumb" style={{ inlineSize: 38 }}>
-                            {show.posterUrl ? <img src={show.posterUrl} alt="" loading="lazy" /> : <Tv size={15} />}
+                            <MediaImage src={show.posterUrl} alt="" fallback={<Tv size={15} />} />
                           </div>
                           <div className="timeline-info">
                             <div className="timeline-title-row">
@@ -494,7 +495,7 @@ export function StatsPage({ refreshSignal }: StatsPageProps) {
                       {monthDetail.movies.map((movie) => (
                         <div key={movie.key} className="timeline-item" style={{ padding: '0.55rem 0.7rem' }}>
                           <div className="timeline-thumb" style={{ inlineSize: 38 }}>
-                            {movie.posterUrl ? <img src={movie.posterUrl} alt="" loading="lazy" /> : <Film size={15} />}
+                            <MediaImage src={movie.posterUrl} alt="" fallback={<Film size={15} />} />
                           </div>
                           <div className="timeline-info">
                             <div className="timeline-title-row">
@@ -523,11 +524,7 @@ export function StatsPage({ refreshSignal }: StatsPageProps) {
                         entry.kind === 'show' ? (
                           <div key={`show-${entry.show.key}`} className="timeline-item" style={{ padding: '0.55rem 0.7rem' }}>
                             <div className="timeline-thumb" style={{ inlineSize: 38 }}>
-                              {entry.show.posterUrl ? (
-                                <img src={entry.show.posterUrl} alt="" loading="lazy" />
-                              ) : (
-                                <Tv size={15} />
-                              )}
+                              <MediaImage src={entry.show.posterUrl} alt="" fallback={<Tv size={15} />} />
                             </div>
                             <div className="timeline-info">
                               <div className="timeline-title-row">
@@ -548,11 +545,7 @@ export function StatsPage({ refreshSignal }: StatsPageProps) {
                         ) : (
                           <div key={`movie-${entry.movie.key}`} className="timeline-item" style={{ padding: '0.55rem 0.7rem' }}>
                             <div className="timeline-thumb" style={{ inlineSize: 38 }}>
-                              {entry.movie.posterUrl ? (
-                                <img src={entry.movie.posterUrl} alt="" loading="lazy" />
-                              ) : (
-                                <Film size={15} />
-                              )}
+                              <MediaImage src={entry.movie.posterUrl} alt="" fallback={<Film size={15} />} />
                             </div>
                             <div className="timeline-info">
                               <div className="timeline-title-row">
@@ -613,7 +606,7 @@ export function StatsPage({ refreshSignal }: StatsPageProps) {
               <div key={`${show.seriesTitle}-${idx}`} className="timeline-item" style={{ padding: '0.55rem 0.7rem' }}>
                 <span className="rank-num">{idx + 1}</span>
                 <div className="timeline-thumb" style={{ inlineSize: 38 }}>
-                  {show.posterUrl ? <img src={show.posterUrl} alt="" loading="lazy" /> : <Tv size={15} />}
+                  <MediaImage src={show.posterUrl} alt="" fallback={<Tv size={15} />} />
                 </div>
                 <div className="timeline-info">
                   <div className="timeline-title" style={{ fontSize: '0.9rem' }}>

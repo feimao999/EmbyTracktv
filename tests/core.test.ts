@@ -14,6 +14,8 @@ import {
   SESSION_COOKIE_NAME,
 } from '../server/auth.js';
 import { cleanupImageCache, getImageCacheStats } from '../server/images.js';
+import { clearTmdbMetadataCache } from '../server/tmdb.js';
+import { syncEmbyServer } from '../server/sync.js';
 import { encryptSecret, decryptSecret, hashPassword, verifyPassword } from '../server/crypto.js';
 
 function createTempDir(): string {
@@ -317,7 +319,7 @@ test('end-to-end v1.3: 10m default sync, no history import, server edit, user de
     // 1. Health & version check
     const health = await admin.request('/api/health');
     assert.equal(health.status, 200);
-    assert.equal(health.json.version, '1.8.0');
+    assert.equal(health.json.version, '1.9.0');
 
     // 2. Register local admin
     const reg = await admin.request('/api/auth/register', {
@@ -996,6 +998,422 @@ test('monthly watch records: /api/stats availableMonths & /api/stats/month aggre
     const bad = await client.request('/api/stats/month?month=2026-13&tzOffset=480');
     assert.equal(bad.status, 400);
   } finally {
+    srv.server.close();
+    database.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('Emby path move / new ItemId: does not re-import old episodes and refreshes stale poster/backdrop sources', async () => {
+  const tempDir = createTempDir();
+  const posterDir = path.join(tempDir, 'posters');
+  fs.mkdirSync(posterDir, { recursive: true });
+
+  let phase: 'before_move' | 'after_move' | 'rewatch_ep1' = 'before_move';
+
+  const mockEmby = await startServer((req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+
+    if (url.pathname.includes('/Images/')) {
+      // After path move, old Emby ItemIds/SeriesIds return 404; only new IDs serve images!
+      if (phase !== 'before_move' && url.pathname.includes('old-')) {
+        res.statusCode = 404;
+        res.end();
+        return;
+      }
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.end(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]));
+      return;
+    }
+
+    res.setHeader('Content-Type', 'application/json');
+
+    if (url.pathname === '/emby/Users/AuthenticateByName' && req.method === 'POST') {
+      res.end(JSON.stringify({ AccessToken: 'tok-move', User: { Id: 'u1', Name: 'Tester' } }));
+      return;
+    }
+    if (url.pathname === '/emby/System/Info/Public') {
+      res.end(JSON.stringify({ ServerName: 'MoveTestNAS' }));
+      return;
+    }
+    if (url.pathname === '/emby/Users/u1/Views') {
+      res.end(JSON.stringify({ Items: [{ Id: 'lib-anime', Name: '动漫', CollectionType: 'tvshows' }] }));
+      return;
+    }
+    if (
+      url.pathname === '/emby/Users/u1/Items/Latest' ||
+      url.pathname === '/emby/Users/u1/Items/Resume' ||
+      url.pathname === '/emby/Shows/NextUp'
+    ) {
+      res.end(JSON.stringify(url.pathname.endsWith('/Latest') ? [] : { Items: [] }));
+      return;
+    }
+    if (url.pathname === '/emby/Users/u1/Items') {
+      const types = url.searchParams.get('IncludeItemTypes');
+      const seriesId = phase === 'before_move' ? 'old-series-1' : 'new-series-1';
+      if (types === 'Series') {
+        res.end(
+          JSON.stringify({
+            Items: [
+              {
+                Id: seriesId,
+                Name: '柜台小姐',
+                Type: 'Series',
+                ProductionYear: 2025,
+                ProviderIds: { Tmdb: '240999' },
+              },
+            ],
+            TotalRecordCount: 1,
+          }),
+        );
+        return;
+      }
+
+      if (phase === 'before_move') {
+        res.end(
+          JSON.stringify({
+            Items: [1, 2, 3].map((ep) => ({
+              Id: `old-ep-${ep}`,
+              Name: `第${ep}话`,
+              Type: 'Episode',
+              SeriesId: 'old-series-1',
+              SeriesName: '柜台小姐',
+              ParentIndexNumber: 1,
+              IndexNumber: ep,
+              RunTimeTicks: 24 * 60 * 10_000_000,
+              UserData: {
+                Played: true,
+                PlayCount: 1,
+                LastPlayedDate: `2026-12-0${ep}T12:00:00.000Z`,
+              },
+            })),
+            TotalRecordCount: 3,
+          }),
+        );
+        return;
+      }
+
+      // After path move: ep 1-3 get brand new ItemIds, LastPlayedDate becomes null or rescan time,
+      // while user actually watched ep 4 at 21:52!
+      const items = [
+        {
+          Id: 'new-ep-4',
+          Name: '第4话',
+          Type: 'Episode',
+          SeriesId: 'new-series-1',
+          SeriesName: '柜台小姐',
+          ParentIndexNumber: 1,
+          IndexNumber: 4,
+          RunTimeTicks: 24 * 60 * 10_000_000,
+          UserData: {
+            Played: true,
+            PlayCount: 1,
+            LastPlayedDate: '2026-12-27T13:52:00.000Z',
+          },
+        },
+        {
+          Id: 'new-ep-1',
+          Name: '第1话',
+          Type: 'Episode',
+          SeriesId: 'new-series-1',
+          SeriesName: '柜台小姐',
+          ParentIndexNumber: 1,
+          IndexNumber: 1,
+          RunTimeTicks: 24 * 60 * 10_000_000,
+          UserData: {
+            Played: true,
+            PlayCount: phase === 'rewatch_ep1' ? 2 : 1,
+            LastPlayedDate: phase === 'rewatch_ep1' ? '2026-12-28T10:00:00.000Z' : null,
+          },
+        },
+        {
+          Id: 'new-ep-2',
+          Name: '第2话',
+          Type: 'Episode',
+          SeriesId: 'new-series-1',
+          SeriesName: '柜台小姐',
+          ParentIndexNumber: 1,
+          IndexNumber: 2,
+          RunTimeTicks: 24 * 60 * 10_000_000,
+          UserData: {
+            Played: true,
+            PlayCount: 1,
+            LastPlayedDate: '2026-12-27T00:51:00.000Z', // Emby rescan stamped date without PlayCount increase
+          },
+        },
+        {
+          Id: 'new-ep-3',
+          Name: '第3话',
+          Type: 'Episode',
+          SeriesId: 'new-series-1',
+          SeriesName: '柜台小姐',
+          ParentIndexNumber: 1,
+          IndexNumber: 3,
+          RunTimeTicks: 24 * 60 * 10_000_000,
+          UserData: {
+            Played: true,
+            PlayCount: 1,
+            LastPlayedDate: null,
+          },
+        },
+      ];
+      res.end(JSON.stringify({ Items: items, TotalRecordCount: items.length }));
+      return;
+    }
+
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: 'not found' }));
+  });
+
+  const config: AppConfig = {
+    port: 0,
+    host: '127.0.0.1',
+    dataDir: tempDir,
+    dbPath: path.join(tempDir, 'move.db'),
+    posterDir,
+    publicUrl: 'https://watch.example.com',
+    appSecret: 'unit-test-secret-value-at-least-32-chars',
+    cookieSecure: 'auto',
+    defaultSyncIntervalMinutes: 10,
+    allowLocalAuthEnv: true,
+    tmdbApiKeyEnv: '',
+    envOidcDefaults: {},
+  };
+
+  const database = new AppDatabase(config.dbPath);
+  const app = createApp(database, config);
+  const srv = await startServer(app);
+
+  try {
+    const client = new CookieJarClient(srv.baseUrl);
+    await client.request('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'admin', password: 'password123' }),
+    });
+
+    // Bind server -> runs initial baseline sync with old ItemIds (ep 1-3)
+    const added = await client.request('/api/servers', {
+      method: 'POST',
+      body: JSON.stringify({
+        authMode: 'user_token',
+        baseUrl: mockEmby.baseUrl,
+        username: 'Tester',
+        password: 'pw',
+      }),
+    });
+    assert.equal(added.status, 201);
+    const serverId = added.json.server.id;
+    // Wait for initial sync to finish
+    await syncEmbyServer(database, config, serverId);
+
+    // Move files in Emby + watch ep 4 -> sync again
+    phase = 'after_move';
+    const syncRes = await syncEmbyServer(database, config, serverId);
+    assert.equal(syncRes.eventsAdded, 1, 'Only newly watched ep 4 should be added, not moved ep 1-3');
+
+    const hist = await client.request('/api/history?tzOffset=480');
+    assert.equal(hist.status, 200);
+    assert.equal(hist.json.items.length, 1);
+    assert.equal(hist.json.items[0].episodeNumber, 4);
+
+    // Old ep 1 media_item must now have its backdrop_source_json updated to new-ep-1 (returns 200, not 404!)
+    const ep1Row = database.db
+      .prepare('SELECT id, backdrop_source_json FROM media_items WHERE episode_number = 1')
+      .get() as { id: number; backdrop_source_json: string };
+    assert.ok(ep1Row.backdrop_source_json.includes('new-ep-1'));
+    assert.ok(ep1Row.backdrop_source_json.includes('new-series-1'));
+
+    const imgRes = await client.request(`/api/media/${ep1Row.id}/image/backdrop`);
+    assert.equal(imgRes.status, 200);
+
+    // Later, genuine rewatch of ep 1 (PlayCount 1 -> 2) MUST still be recorded
+    phase = 'rewatch_ep1';
+    const rewatchSync = await syncEmbyServer(database, config, serverId);
+    assert.equal(rewatchSync.eventsAdded, 1);
+  } finally {
+    mockEmby.server.close();
+    srv.server.close();
+    database.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('TMDB API integration: admin test/save, lazy on-demand fetch when Emby deleted video, ID resolution & TTL eviction', async () => {
+  const tempDir = createTempDir();
+  const posterDir = path.join(tempDir, 'posters');
+  fs.mkdirSync(posterDir, { recursive: true });
+  clearTmdbMetadataCache();
+
+  let stillRequests = 0;
+  let posterRequests = 0;
+  const mockTmdb = await startServer((req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const apiKey = url.searchParams.get('api_key');
+
+    if (url.pathname.startsWith('/img/')) {
+      if (url.pathname.includes('still')) stillRequests++;
+      if (url.pathname.includes('poster')) posterRequests++;
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.end(Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0x01, 0x02, 0xff, 0xd9]));
+      return;
+    }
+
+    res.setHeader('Content-Type', 'application/json');
+    if (apiKey !== 'valid-tmdb-key') {
+      res.statusCode = 401;
+      res.end(JSON.stringify({ status_message: 'Invalid API key' }));
+      return;
+    }
+
+    if (url.pathname === '/api/configuration') {
+      res.end(JSON.stringify({ images: { secure_base_url: 'https://image.tmdb.org/t/p/' } }));
+      return;
+    }
+    if (url.pathname === '/api/tv/240999/season/1/episode/12') {
+      res.end(JSON.stringify({ still_path: '/ep12-still.jpg' }));
+      return;
+    }
+    if (url.pathname === '/api/tv/240999') {
+      res.end(JSON.stringify({ name: '柜台小姐', poster_path: '/show-poster.jpg', backdrop_path: '/show-bd.jpg' }));
+      return;
+    }
+    if (url.pathname === '/api/find/tt1375666') {
+      res.end(JSON.stringify({ movie_results: [{ id: 27205 }] }));
+      return;
+    }
+    if (url.pathname === '/api/movie/27205') {
+      res.end(JSON.stringify({ title: '盗梦空间', poster_path: '/mov-poster.jpg', backdrop_path: '/mov-bd.jpg' }));
+      return;
+    }
+
+    res.statusCode = 404;
+    res.end(JSON.stringify({}));
+  });
+
+  const prevApiBase = process.env.TMDB_API_BASE_URL;
+  const prevImgBase = process.env.TMDB_IMAGE_BASE_URL;
+  process.env.TMDB_API_BASE_URL = `${mockTmdb.baseUrl}/api`;
+  process.env.TMDB_IMAGE_BASE_URL = `${mockTmdb.baseUrl}/img`;
+
+  const config: AppConfig = {
+    port: 0,
+    host: '127.0.0.1',
+    dataDir: tempDir,
+    dbPath: path.join(tempDir, 'tmdb.db'),
+    posterDir,
+    publicUrl: 'https://watch.example.com',
+    appSecret: 'unit-test-secret-value-at-least-32-chars',
+    cookieSecure: 'auto',
+    defaultSyncIntervalMinutes: 10,
+    allowLocalAuthEnv: true,
+    tmdbApiKeyEnv: '',
+    envOidcDefaults: {},
+  };
+
+  const database = new AppDatabase(config.dbPath);
+  const app = createApp(database, config);
+  const srv = await startServer(app);
+
+  try {
+    const client = new CookieJarClient(srv.baseUrl);
+    await client.request('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'admin', password: 'password123' }),
+    });
+
+    // 1. Test invalid & valid TMDB key via admin API
+    const badTest = await client.request('/api/auth/admin/tmdb/test', {
+      method: 'POST',
+      body: JSON.stringify({ apiKey: 'wrong-key' }),
+    });
+    assert.equal(badTest.status, 400);
+
+    const goodTest = await client.request('/api/auth/admin/tmdb/test', {
+      method: 'POST',
+      body: JSON.stringify({ apiKey: 'valid-tmdb-key' }),
+    });
+    assert.equal(goodTest.status, 200);
+    assert.equal(goodTest.json.ok, true);
+
+    // 2. Save TMDB key & tmdb_first priority
+    const saved = await client.request('/api/auth/admin/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        tmdb: { apiKey: 'valid-tmdb-key', imageSourcePriority: 'tmdb_first' },
+      }),
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.json.tmdb.hasApiKey, true);
+    assert.equal(saved.json.tmdb.keySource, 'db');
+    assert.equal(saved.json.tmdb.imageSourcePriority, 'tmdb_first');
+
+    // 3. Insert an episode whose Emby server/video no longer exists (no poster_source_json or dead Emby serverId)
+    const epId = Number(
+      database.db
+        .prepare(`
+          INSERT INTO media_items (
+            canonical_key, series_canonical_key, media_type, title, series_title,
+            season_number, episode_number, year, tmdb_id
+          ) VALUES ('series:tmdb:240999:s1:e12', 'series:tmdb:240999', 'episode', '第12集', '柜台小姐', 1, 12, 2025, '240999')
+        `)
+        .run().lastInsertRowid,
+    );
+
+    // Insert a movie WITHOUT tmdb_id (only imdb_id) to verify automatic TMDB ID resolution
+    const movId = Number(
+      database.db
+        .prepare(`
+          INSERT INTO media_items (
+            canonical_key, media_type, title, year, imdb_id
+          ) VALUES ('movie:imdb:tt1375666', 'movie', '盗梦空间', 2010, 'tt1375666')
+        `)
+        .run().lastInsertRowid,
+    );
+
+    // Lazy fetch: nothing downloaded before viewing
+    const statsBefore = await getImageCacheStats(database, config);
+    assert.equal(statsBefore.fileCount, 0);
+
+    // Fetch episode still & poster on-demand from TMDB
+    const epBackdropRes = await client.request(`/api/media/${epId}/image/backdrop`);
+    assert.equal(epBackdropRes.status, 200);
+    assert.equal(stillRequests, 1);
+
+    // Second request hits local disk cache (no extra TMDB image fetch)
+    const epBackdropCached = await client.request(`/api/media/${epId}/image/backdrop`);
+    assert.equal(epBackdropCached.status, 200);
+    assert.equal(stillRequests, 1);
+
+    const epPosterRes = await client.request(`/api/media/${epId}/image/poster`);
+    assert.equal(epPosterRes.status, 200);
+    assert.equal(posterRequests, 1);
+
+    // Movie without tmdb_id resolves via imdb_id and saves tmdb_id to DB
+    const movPosterRes = await client.request(`/api/media/${movId}/image/poster`);
+    assert.equal(movPosterRes.status, 200);
+    const movRow = database.db.prepare('SELECT tmdb_id FROM media_items WHERE id = ?').get(movId) as {
+      tmdb_id: string | null;
+    };
+    assert.equal(movRow.tmdb_id, '27205');
+
+    // 4. Simulate 10 days passing without access -> cleanupImageCache evicts TMDB cached files
+    const evicted = await cleanupImageCache(database, config, {
+      nowMs: Date.now() + 10 * 86_400_000,
+    });
+    assert.equal(evicted.deletedCount, 3);
+    assert.equal(evicted.remainingCount, 0);
+
+    // 5. Visiting again automatically re-fetches from TMDB on demand!
+    const epBackdropRefetch = await client.request(`/api/media/${epId}/image/backdrop`);
+    assert.equal(epBackdropRefetch.status, 200);
+    assert.equal(stillRequests, 2);
+  } finally {
+    if (prevApiBase === undefined) delete process.env.TMDB_API_BASE_URL;
+    else process.env.TMDB_API_BASE_URL = prevApiBase;
+    if (prevImgBase === undefined) delete process.env.TMDB_IMAGE_BASE_URL;
+    else process.env.TMDB_IMAGE_BASE_URL = prevImgBase;
+    clearTmdbMetadataCache();
+    mockTmdb.server.close();
     srv.server.close();
     database.close();
     fs.rmSync(tempDir, { recursive: true, force: true });

@@ -304,6 +304,8 @@ async function runSyncEmbyServer(
         iden.mediaType === 'episode' && (seriesItem?.Id || item.SeriesId)
           ? seriesItem?.Id || item.SeriesId!
           : item.Id;
+      const effectiveTmdbId = iden.tmdbId || existing?.tmdb_id || undefined;
+      const seriesTargetId = seriesItem?.Id || item.SeriesId || undefined;
 
       const posterSource: ImageSourceRef = {
         serverId: server.id,
@@ -312,7 +314,7 @@ async function runSyncEmbyServer(
         maxWidth: 360,
         cacheKey: `emby:poster:${server.id}:${posterTargetId}:${iden.seriesCanonicalKey || iden.canonicalKey}`,
         tmdbType: iden.mediaType === 'movie' ? 'movie' : 'tv',
-        tmdbId: iden.tmdbId || undefined,
+        tmdbId: effectiveTmdbId,
       };
 
       const backdropSource: ImageSourceRef =
@@ -322,22 +324,26 @@ async function runSyncEmbyServer(
               embyItemId: item.Id,
               imageType: 'Primary',
               maxWidth: 640,
-              cacheKey: `emby:still:${iden.canonicalKey}`,
-              fallbackItemId: seriesItem?.Id || item.SeriesId || undefined,
+              cacheKey: `emby:still:${server.id}:${item.Id}:${iden.canonicalKey}`,
+              fallbackItemId: seriesTargetId,
               fallbackType: 'Backdrop',
+              secondaryFallbackItemId: seriesTargetId,
+              secondaryFallbackType: 'Primary',
               tmdbType: 'tv',
-              tmdbId: iden.tmdbId || undefined,
+              tmdbId: effectiveTmdbId,
+              seasonNumber: iden.seasonNumber ?? undefined,
+              episodeNumber: iden.episodeNumber ?? undefined,
             }
           : {
               serverId: server.id,
               embyItemId: item.Id,
               imageType: 'Backdrop',
               maxWidth: 640,
-              cacheKey: `emby:backdrop:${iden.canonicalKey}`,
+              cacheKey: `emby:backdrop:${server.id}:${item.Id}:${iden.canonicalKey}`,
               fallbackItemId: item.Id,
               fallbackType: 'Primary',
               tmdbType: 'movie',
-              tmdbId: iden.tmdbId || undefined,
+              tmdbId: effectiveTmdbId,
             };
 
       const genresJson = JSON.stringify(
@@ -355,8 +361,8 @@ async function runSyncEmbyServer(
                 year = COALESCE(?, year), runtime_minutes = ?, genres_json = ?,
                 overview = COALESCE(?, overview),
                 tmdb_id = COALESCE(?, tmdb_id), imdb_id = COALESCE(?, imdb_id), tvdb_id = COALESCE(?, tvdb_id),
-                poster_source_json = COALESCE(poster_source_json, ?),
-                backdrop_source_json = COALESCE(backdrop_source_json, ?),
+                poster_source_json = ?,
+                backdrop_source_json = ?,
                 updated_at = datetime('now')
             WHERE id = ?
           `)
@@ -527,11 +533,29 @@ async function runSyncEmbyServer(
             const lastPlayedIso = normalizeIsoDate(item.UserData?.LastPlayedDate);
             const lastPlayedMs = parseIsoTimeMs(lastPlayedIso);
 
-            const prevState = database.db
-              .prepare('SELECT * FROM server_item_states WHERE server_id = ? AND emby_item_id = ?')
+            const prevByItemId = database.db
+              .prepare('SELECT emby_item_id, is_played, play_count, last_played_date FROM server_item_states WHERE server_id = ? AND emby_item_id = ?')
               .get(server.id, item.Id) as
-              | { is_played: number; play_count: number; last_played_date: string | null }
+              | { emby_item_id: string; is_played: number; play_count: number; last_played_date: string | null }
               | undefined;
+
+            // If Emby assigned a new ItemId (e.g. after moving/renaming video paths), match prior state by canonical media_item_id
+            const prevByMediaId = !prevByItemId
+              ? (database.db
+                  .prepare(`
+                    SELECT emby_item_id, is_played, play_count, last_played_date
+                    FROM server_item_states
+                    WHERE server_id = ? AND media_item_id = ?
+                    ORDER BY is_played DESC, play_count DESC, updated_at DESC
+                    LIMIT 1
+                  `)
+                  .get(server.id, mediaItem.id) as
+                  | { emby_item_id: string; is_played: number; play_count: number; last_played_date: string | null }
+                  | undefined)
+              : undefined;
+
+            const prevState = prevByItemId || prevByMediaId;
+            const migratedFromOldItemId = Boolean(!prevByItemId && prevByMediaId);
             const prevPlayedMs = parseIsoTimeMs(prevState?.last_played_date);
 
             if (isInitialSync) {
@@ -539,20 +563,37 @@ async function runSyncEmbyServer(
             } else {
               const newlyPlayed = !prevState || prevState.is_played === 0;
               const playCountIncreased = Boolean(prevState && playCount > prevState.play_count);
+              // During an Emby ItemId migration (file path move/rescan), ignore LastPlayedDate resets/stamps unless playCount actually increased.
               const playedDateAdvanced = Boolean(
-                lastPlayedMs !== null &&
+                !migratedFromOldItemId &&
+                  lastPlayedMs !== null &&
                   prevPlayedMs !== null &&
                   lastPlayedMs - prevPlayedMs > 10 * 60 * 1000,
               );
 
               if (newlyPlayed || playCountIncreased || playedDateAdvanced) {
-                const eventIso = lastPlayedIso || new Date().toISOString();
-                const source = newlyPlayed ? 'emby_poll' : 'emby_rewatch';
-                if (insertWatchEventIfNotDup(mediaItem, library, eventIso, 1, source)) {
-                  eventsAdded++;
+                const hasExistingUndatedDup =
+                  !lastPlayedIso &&
+                  Boolean(
+                    database.db
+                      .prepare(
+                        'SELECT id FROM watch_events WHERE user_id = ? AND media_item_id = ? AND deleted_at IS NULL LIMIT 1',
+                      )
+                      .get(server.user_id, mediaItem.id),
+                  );
+                if (!hasExistingUndatedDup) {
+                  const eventIso = lastPlayedIso || new Date().toISOString();
+                  const source = newlyPlayed ? 'emby_poll' : 'emby_rewatch';
+                  if (insertWatchEventIfNotDup(mediaItem, library, eventIso, 1, source)) {
+                    eventsAdded++;
+                  }
                 }
               }
             }
+
+            const effectivePlayCount =
+              migratedFromOldItemId && prevState ? Math.max(playCount, prevState.play_count) : playCount;
+            const effectiveLastPlayedIso = lastPlayedIso ?? prevState?.last_played_date ?? null;
 
             database.db
               .prepare(`
@@ -568,7 +609,17 @@ async function runSyncEmbyServer(
                   last_played_date = excluded.last_played_date,
                   updated_at = datetime('now')
               `)
-              .run(server.id, item.Id, library.id, mediaItem.id, playCount, lastPlayedIso);
+              .run(server.id, item.Id, library.id, mediaItem.id, effectivePlayCount, effectiveLastPlayedIso);
+
+            if (migratedFromOldItemId) {
+              // Prune stale old emby_item_id row in the same library so state table stays clean
+              database.db
+                .prepare(`
+                  DELETE FROM server_item_states
+                  WHERE server_id = ? AND library_db_id = ? AND media_item_id = ? AND emby_item_id != ?
+                `)
+                .run(server.id, library.id, mediaItem.id, item.Id);
+            }
           }
           database.db.exec('COMMIT');
         } catch (err) {

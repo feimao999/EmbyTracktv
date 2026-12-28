@@ -5,7 +5,12 @@ import { AppConfig } from '../config.js';
 import { AppDatabase } from '../db.js';
 import { AuthedRequest, requireAuth } from '../auth.js';
 import { sha256Hex } from '../crypto.js';
-import { ensureLatestItemPoster, ensureMediaImage, touchCachedImage } from '../images.js';
+import {
+  ensureLatestItemPoster,
+  ensureMediaImage,
+  getImageCacheEpoch,
+  touchCachedImage,
+} from '../images.js';
 
 const VISIBLE_LIBRARY_CLAUSE = '(we.library_db_id IS NULL OR el.is_visible = 1)';
 
@@ -113,30 +118,30 @@ function calculateStreak(dayKeys: Set<string>, tzOffsetMinutes: number): number 
   return streak;
 }
 
-function imageVersionToken(sourceJson: unknown, cachedPath: unknown): string {
+function imageVersionToken(sourceJson: unknown, cachedPath: unknown, epoch = '0'): string {
   const key = String(sourceJson || cachedPath || '');
-  return key ? sha256Hex(key).slice(0, 12) : '';
+  return key ? sha256Hex(`${epoch}:${key}`).slice(0, 12) : '';
 }
 
-function mediaPosterUrl(row: Record<string, unknown>, idField = 'mediaId'): string | null {
-  if (row.posterPath || row.posterSourceJson) {
-    const v = imageVersionToken(row.posterSourceJson, row.posterPath);
+function mediaPosterUrl(row: Record<string, unknown>, idField = 'mediaId', epoch = '0'): string | null {
+  if (row.posterPath || row.posterSourceJson || row.tmdbId) {
+    const v = imageVersionToken(row.posterSourceJson || row.tmdbId, row.posterPath, epoch);
     return `/api/media/${row[idField]}/image/poster${v ? `?v=${v}` : ''}`;
   }
   return null;
 }
 
-function mediaBackdropUrl(row: Record<string, unknown>, idField = 'mediaId'): string | null {
-  if (row.backdropPath || row.backdropSourceJson) {
-    const v = imageVersionToken(row.backdropSourceJson, row.backdropPath);
+function mediaBackdropUrl(row: Record<string, unknown>, idField = 'mediaId', epoch = '0'): string | null {
+  if (row.backdropPath || row.backdropSourceJson || row.tmdbId) {
+    const v = imageVersionToken(row.backdropSourceJson || row.tmdbId, row.backdropPath, epoch);
     return `/api/media/${row[idField]}/image/backdrop${v ? `?v=${v}` : ''}`;
   }
   return null;
 }
 
-function latestPosterUrl(row: Record<string, unknown>): string | null {
+function latestPosterUrl(row: Record<string, unknown>, epoch = '0'): string | null {
   if (row.posterPath || row.posterSourceJson) {
-    const v = imageVersionToken(row.posterSourceJson, row.posterPath);
+    const v = imageVersionToken(row.posterSourceJson, row.posterPath, epoch);
     return `/api/latest/${row.id}/poster${v ? `?v=${v}` : ''}`;
   }
   return null;
@@ -255,6 +260,7 @@ function getDeduplicatedUpNext(database: AppDatabase, userId: number) {
     return Number(a.row.sortOrder) - Number(b.row.sortOrder);
   });
 
+  const epoch = getImageCacheEpoch(database);
   const seenGroup = new Set<string>();
   const result: Array<Record<string, unknown>> = [];
 
@@ -268,8 +274,8 @@ function getDeduplicatedUpNext(database: AppDatabase, userId: number) {
     const { posterSourceJson: _ps, backdropSourceJson: _bs, ...clean } = row;
     result.push({
       ...clean,
-      posterUrl: mediaPosterUrl(row),
-      backdropUrl: mediaBackdropUrl(row),
+      posterUrl: mediaPosterUrl(row, 'mediaId', epoch),
+      backdropUrl: mediaBackdropUrl(row, 'mediaId', epoch),
     });
     if (result.length >= 14) break;
   }
@@ -295,6 +301,7 @@ function getDeduplicatedLatest(database: AppDatabase, userId: number) {
     `)
     .all(userId) as Array<Record<string, unknown>>;
 
+  const epoch = getImageCacheEpoch(database);
   const seen = new Set<string>();
   const result: Array<Record<string, unknown>> = [];
   for (const row of rows) {
@@ -312,7 +319,7 @@ function getDeduplicatedLatest(database: AppDatabase, userId: number) {
       serverName: row.serverName,
       libraryId: Number(row.libraryId),
       libraryName: row.libraryName,
-      posterUrl: latestPosterUrl(row),
+      posterUrl: latestPosterUrl(row, epoch),
     });
     if (result.length >= 14) break;
   }
@@ -439,6 +446,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
     }
     heatmap.sort((a, b) => a.date.localeCompare(b.date));
 
+    const epoch = getImageCacheEpoch(database);
     const recentRows = database.db
       .prepare(`
         SELECT we.id, we.watched_at as watchedAt, we.date_known as dateKnown,
@@ -446,7 +454,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
                we.library_name as libraryName, we.source,
                m.id as mediaId, m.media_type as mediaType, m.title, m.series_title as seriesTitle,
                m.season_number as seasonNumber, m.episode_number as episodeNumber,
-               m.year, m.poster_path as posterPath, m.backdrop_path as backdropPath,
+               m.year, m.tmdb_id as tmdbId, m.poster_path as posterPath, m.backdrop_path as backdropPath,
                m.poster_source_json as posterSourceJson, m.backdrop_source_json as backdropSourceJson
         FROM watch_events we
         LEFT JOIN emby_libraries el ON el.id = we.library_db_id
@@ -462,8 +470,8 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
         return {
           ...clean,
           localDate: toLocalDayKey(String(row.watchedAt), tzOffset),
-          posterUrl: mediaPosterUrl(row),
-          backdropUrl: mediaBackdropUrl(row),
+          posterUrl: mediaPosterUrl(row, 'mediaId', epoch),
+          backdropUrl: mediaBackdropUrl(row, 'mediaId', epoch),
         };
       });
 
@@ -574,6 +582,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       `)
       .get(...itemParams) as { total: number };
 
+    const epoch = getImageCacheEpoch(database);
     const items = database.db
       .prepare(`
         SELECT we.id, we.watched_at as watchedAt, we.date_known as dateKnown,
@@ -581,7 +590,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
                we.server_name as serverName, we.library_name as libraryName, we.source,
                m.id as mediaId, m.media_type as mediaType, m.title, m.series_title as seriesTitle,
                m.season_number as seasonNumber, m.episode_number as episodeNumber,
-               m.year, m.poster_path as posterPath, m.backdrop_path as backdropPath,
+               m.year, m.tmdb_id as tmdbId, m.poster_path as posterPath, m.backdrop_path as backdropPath,
                m.poster_source_json as posterSourceJson, m.backdrop_source_json as backdropSourceJson
         FROM watch_events we
         LEFT JOIN emby_libraries el ON el.id = we.library_db_id
@@ -597,8 +606,8 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
         return {
           ...clean,
           localDate: Number(row.dateKnown) === 1 ? toLocalDayKey(String(row.watchedAt), tzOffset) : null,
-          posterUrl: mediaPosterUrl(row),
-          backdropUrl: mediaBackdropUrl(row),
+          posterUrl: mediaPosterUrl(row, 'mediaId', epoch),
+          backdropUrl: mediaBackdropUrl(row, 'mediaId', epoch),
         };
       });
 
@@ -702,6 +711,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
     const DECADE_ORDER = ['2020s', '2010s', '2000s', '1990s', '1980s 及以前'];
     const decadeMap = new Map<string, { count: number; minutes: number }>();
 
+    const epoch = getImageCacheEpoch(database);
     for (const r of filtered) {
       const mins = r.runtimeMinutes || 0;
       totalMinutes += mins;
@@ -714,7 +724,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
         episodeCount++;
         const skey = r.seriesCanonicalKey || r.seriesTitle || r.title;
         uniqueShows.add(skey);
-        const pUrl = mediaPosterUrl(r as unknown as Record<string, unknown>);
+        const pUrl = mediaPosterUrl(r as unknown as Record<string, unknown>, 'mediaId', epoch);
         const curShow = showMap.get(skey) || {
           seriesTitle: r.seriesTitle || r.title,
           episodes: 0,
@@ -938,6 +948,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       }
     >();
 
+    const epoch = getImageCacheEpoch(database);
     for (const r of rows) {
       const localDate = toLocalDayKey(r.watchedAt, tzOffset);
       if (!localDate.startsWith(`${monthParam}-`)) continue;
@@ -946,7 +957,7 @@ export function createDashboardRouter(database: AppDatabase, config: AppConfig):
       totalWatches++;
       totalMinutes += mins;
       monthActiveDays.add(localDate);
-      const pUrl = mediaPosterUrl(r as unknown as Record<string, unknown>);
+      const pUrl = mediaPosterUrl(r as unknown as Record<string, unknown>, 'mediaId', epoch);
 
       if (r.mediaType === 'episode') {
         episodeCount++;

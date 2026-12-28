@@ -31,8 +31,14 @@ import {
   getImageCacheMaxMb,
   getImageCacheStats,
   getImageCacheTtlDays,
+  getImageSourcePriority,
+  getTmdbApiKey,
+  ImageSourcePriority,
   setImageCacheTtlDays,
+  setImageSourcePriority,
+  setTmdbApiKey,
 } from '../images.js';
+import { testTmdbApiKey } from '../tmdb.js';
 import { logger } from '../logger.js';
 
 function serializeUser(database: AppDatabase, user: UserRow) {
@@ -58,11 +64,17 @@ function serializeUser(database: AppDatabase, user: UserRow) {
 function buildAdminSettingsPayload(database: AppDatabase, config: AppConfig) {
   const authentik = getOidcProviderConfig(database, config, 'authentik');
   const google = getOidcProviderConfig(database, config, 'google');
+  const tmdbKeyInfo = getTmdbApiKey(database, config);
   return {
     localAuthEnabled: isLocalAuthEnabled(database, config),
     syncIntervalMinutes: getGlobalSyncIntervalMinutes(database, config),
     imageCacheTtlDays: getImageCacheTtlDays(database),
     imageCacheMaxMb: getImageCacheMaxMb(database),
+    tmdb: {
+      hasApiKey: Boolean(tmdbKeyInfo.apiKey),
+      keySource: tmdbKeyInfo.source,
+      imageSourcePriority: getImageSourcePriority(database),
+    },
     publicUrl: config.publicUrl,
     authentik: {
       name: authentik.name,
@@ -226,9 +238,14 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
 
   router.patch('/admin/settings', requireAdmin, (req: AuthedRequest, res) => {
     try {
-      const { syncIntervalMinutes, imageCacheTtlDays, authentik, google } = req.body as {
+      const { syncIntervalMinutes, imageCacheTtlDays, tmdb, authentik, google } = req.body as {
         syncIntervalMinutes?: number;
         imageCacheTtlDays?: number;
+        tmdb?: {
+          apiKey?: string;
+          clearApiKey?: boolean;
+          imageSourcePriority?: ImageSourcePriority;
+        };
         authentik?: {
           name?: string;
           issuer?: string;
@@ -263,6 +280,20 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
         logger.info('admin', `图片缓存自动清理天数已更新为 ${clamped} 天`);
       }
 
+      if (tmdb) {
+        if (tmdb.clearApiKey) {
+          setTmdbApiKey(database, config, null);
+          logger.info('admin', '已清除网页配置的 TMDB API Key');
+        } else if (typeof tmdb.apiKey === 'string' && tmdb.apiKey.trim().length > 0) {
+          setTmdbApiKey(database, config, tmdb.apiKey.trim());
+          logger.info('admin', '已更新 TMDB API Key');
+        }
+        if (tmdb.imageSourcePriority === 'tmdb_first' || tmdb.imageSourcePriority === 'emby_first') {
+          const saved = setImageSourcePriority(database, tmdb.imageSourcePriority);
+          logger.info('admin', `图片来源优先级已更新为 ${saved}`);
+        }
+      }
+
       res.json(buildAdminSettingsPayload(database, config));
     } catch (err) {
       logger.warn('admin', '保存管理员设置失败', {
@@ -270,6 +301,20 @@ export function createAuthRouter(database: AppDatabase, config: AppConfig, appVe
       });
       res.status(400).json({ error: err instanceof Error ? err.message : '保存设置失败' });
     }
+  });
+
+  router.post('/admin/tmdb/test', requireAdmin, async (req: AuthedRequest, res) => {
+    const body = req.body as { apiKey?: string } | undefined;
+    const candidate =
+      typeof body?.apiKey === 'string' && body.apiKey.trim().length > 0
+        ? body.apiKey.trim()
+        : getTmdbApiKey(database, config).apiKey;
+    const result = await testTmdbApiKey(candidate);
+    if (!result.ok) {
+      res.status(400).json({ ok: false, error: result.error || 'TMDB 连接测试失败' });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   router.get('/admin/image-cache', requireAdmin, async (_req, res) => {

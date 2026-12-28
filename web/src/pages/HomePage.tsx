@@ -5,6 +5,7 @@ import {
   formatEpisodeCode,
   formatTimeShort,
 } from '../api';
+import { MediaImage } from '../components/MediaImage';
 
 interface HomePageProps {
   data: DashboardData | null;
@@ -71,14 +72,17 @@ export function HomePage({
               return (
                 <article key={`${item.kind}-${item.id}`} className="media-card">
                   <div className="poster-box">
-                    {item.posterUrl ? (
-                      <img src={item.posterUrl} alt={mainTitle} loading="lazy" />
-                    ) : (
-                      <div className="poster-fallback">
-                        {item.mediaType === 'movie' ? <Film size={24} /> : <Tv size={24} />}
-                        <span>{mainTitle}</span>
-                      </div>
-                    )}
+                    <MediaImage
+                      src={item.posterUrl}
+                      fallbackSrc={item.backdropUrl}
+                      alt={mainTitle}
+                      fallback={
+                        <div className="poster-fallback">
+                          {item.mediaType === 'movie' ? <Film size={24} /> : <Tv size={24} />}
+                          <span>{mainTitle}</span>
+                        </div>
+                      }
+                    />
                   </div>
                   <div className="media-card-body">
                     <span className="media-title" title={mainTitle}>
@@ -122,14 +126,16 @@ export function HomePage({
             {data.latest.map((item) => (
               <article key={`latest-${item.id}`} className="media-card">
                 <div className="poster-box">
-                  {item.posterUrl ? (
-                    <img src={item.posterUrl} alt={item.title} loading="lazy" />
-                  ) : (
-                    <div className="poster-fallback">
-                      {item.mediaType === 'movie' ? <Film size={24} /> : <Tv size={24} />}
-                      <span>{item.title}</span>
-                    </div>
-                  )}
+                  <MediaImage
+                    src={item.posterUrl}
+                    alt={item.title}
+                    fallback={
+                      <div className="poster-fallback">
+                        {item.mediaType === 'movie' ? <Film size={24} /> : <Tv size={24} />}
+                        <span>{item.title}</span>
+                      </div>
+                    }
+                  />
                 </div>
                 <div className="media-card-body">
                   <span className="media-title" title={item.title}>
@@ -165,13 +171,12 @@ export function HomePage({
               return (
                 <article key={ev.id} className="timeline-item">
                   <div className="timeline-thumb">
-                    {ev.posterUrl ? (
-                      <img src={ev.posterUrl} alt="" loading="lazy" />
-                    ) : ev.mediaType === 'movie' ? (
-                      <Film size={18} />
-                    ) : (
-                      <Tv size={18} />
-                    )}
+                    <MediaImage
+                      src={ev.posterUrl}
+                      fallbackSrc={ev.backdropUrl}
+                      alt=""
+                      fallback={ev.mediaType === 'movie' ? <Film size={18} /> : <Tv size={18} />}
+                    />
                   </div>
                   <div className="timeline-info">
                     <div className="timeline-title-row">

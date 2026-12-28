@@ -262,6 +262,7 @@ export class AppDatabase {
       CREATE INDEX IF NOT EXISTS idx_servers_user ON emby_servers(user_id);
       CREATE INDEX IF NOT EXISTS idx_libs_server ON emby_libraries(server_id);
       CREATE INDEX IF NOT EXISTS idx_media_series ON media_items(series_canonical_key);
+      CREATE INDEX IF NOT EXISTS idx_server_item_states_media ON server_item_states(server_id, media_item_id);
       CREATE INDEX IF NOT EXISTS idx_watch_user_date ON watch_events(user_id, watched_at DESC);
       CREATE INDEX IF NOT EXISTS idx_watch_user_media ON watch_events(user_id, media_item_id);
       CREATE INDEX IF NOT EXISTS idx_upnext_user ON up_next_items(user_id);
@@ -296,6 +297,10 @@ export class AppDatabase {
         'INSERT INTO app_settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
       )
       .run(key, value);
+  }
+
+  public deleteSetting(key: string): void {
+    this.db.prepare('DELETE FROM app_settings WHERE key = ?').run(key);
   }
 
   public close(): void {

@@ -3,10 +3,12 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { AppConfig } from './config.js';
 import { AppDatabase, EmbyServerRow } from './db.js';
-import { decryptSecret, sha256Hex } from './crypto.js';
+import { decryptSecret, encryptSecret, sha256Hex } from './crypto.js';
 import { downloadEmbyImage } from './emby.js';
-import { extFromContentType, fetchTmdbMetadata } from './tmdb.js';
+import { downloadTmdbImage, extFromContentType, resolveTmdbId } from './tmdb.js';
 import { logger } from './logger.js';
+
+export type ImageSourcePriority = 'tmdb_first' | 'emby_first';
 
 export interface ImageSourceRef {
   serverId: number;
@@ -16,8 +18,24 @@ export interface ImageSourceRef {
   cacheKey: string;
   fallbackItemId?: string;
   fallbackType?: 'Primary' | 'Backdrop';
+  secondaryFallbackItemId?: string;
+  secondaryFallbackType?: 'Primary' | 'Backdrop';
   tmdbType?: 'movie' | 'tv';
   tmdbId?: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+}
+
+interface MediaLookupMeta {
+  mediaId?: number;
+  tmdbType?: 'movie' | 'tv';
+  tmdbId?: string | null;
+  imdbId?: string | null;
+  tvdbId?: string | null;
+  title?: string | null;
+  year?: number | null;
+  seasonNumber?: number | null;
+  episodeNumber?: number | null;
 }
 
 export const DEFAULT_IMAGE_CACHE_TTL_DAYS = 7;
@@ -42,6 +60,68 @@ export interface ImageCacheCleanupResult {
 
 const inflightImageLoads = new Map<string, Promise<string | null>>();
 let activeCleanupPromise: Promise<ImageCacheCleanupResult> | null = null;
+
+export function getImageCacheEpoch(database: AppDatabase): string {
+  return database.getSetting('image_cache_epoch') || '0';
+}
+
+export function bumpImageCacheEpoch(database: AppDatabase): string {
+  const next = String(Date.now());
+  database.setSetting('image_cache_epoch', next);
+  return next;
+}
+
+export function getTmdbApiKey(
+  database: AppDatabase,
+  config: AppConfig,
+): { apiKey: string; source: 'db' | 'env' | 'none' } {
+  const enc = database.getSetting('tmdb_api_key_enc');
+  if (enc) {
+    try {
+      const decrypted = decryptSecret(enc, config.appSecret).trim();
+      if (decrypted) {
+        return { apiKey: decrypted, source: 'db' };
+      }
+    } catch {
+      // Ignore corrupted encrypted setting and fall back to env
+    }
+  }
+  const envKey = config.tmdbApiKeyEnv?.trim() || '';
+  if (envKey) {
+    return { apiKey: envKey, source: 'env' };
+  }
+  return { apiKey: '', source: 'none' };
+}
+
+export function setTmdbApiKey(
+  database: AppDatabase,
+  config: AppConfig,
+  apiKey: string | null,
+): void {
+  const trimmed = (apiKey || '').trim();
+  if (!trimmed) {
+    database.deleteSetting('tmdb_api_key_enc');
+  } else {
+    database.setSetting('tmdb_api_key_enc', encryptSecret(trimmed, config.appSecret));
+  }
+  bumpImageCacheEpoch(database);
+}
+
+export function getImageSourcePriority(database: AppDatabase): ImageSourcePriority {
+  const raw = database.getSetting('image_source_priority');
+  if (raw === 'emby_first' || raw === 'tmdb_first') return raw;
+  return 'tmdb_first';
+}
+
+export function setImageSourcePriority(
+  database: AppDatabase,
+  priority: ImageSourcePriority,
+): ImageSourcePriority {
+  const normalized: ImageSourcePriority = priority === 'emby_first' ? 'emby_first' : 'tmdb_first';
+  database.setSetting('image_source_priority', normalized);
+  bumpImageCacheEpoch(database);
+  return normalized;
+}
 
 export function getImageCacheTtlDays(database: AppDatabase): number {
   const raw = database.getSetting('image_cache_ttl_days');
@@ -194,7 +274,7 @@ export async function cleanupImageCache(
       }
     }
 
-    // Clear stale cached filenames in DB (source_json stays intact so images auto-refetch when visited)
+    // Clear stale cached filenames in DB (source_json & tmdb_id stay intact so images auto-refetch when visited)
     if (forceAll) {
       database.db.exec('BEGIN');
       try {
@@ -205,6 +285,7 @@ export async function cleanupImageCache(
         database.db.exec('ROLLBACK');
         throw err;
       }
+      bumpImageCacheEpoch(database);
     } else if (deletedNames.length > 0) {
       const clearMediaPoster = database.db.prepare(
         'UPDATE media_items SET poster_path = NULL WHERE poster_path = ?',
@@ -272,71 +353,166 @@ async function writePosterAsync(
   return filename;
 }
 
-async function resolveFromSource(
+async function tryFetchFromEmby(
   database: AppDatabase,
   config: AppConfig,
-  source: ImageSourceRef,
-  kind: 'poster' | 'backdrop',
+  source: ImageSourceRef | null,
 ): Promise<string | null> {
+  if (!source) return null;
   const server = database.db
     .prepare('SELECT * FROM emby_servers WHERE id = ?')
     .get(source.serverId) as unknown as EmbyServerRow | undefined;
 
-  if (server) {
-    try {
-      const token = decryptSecret(server.token_enc, config.appSecret);
-      const primary = await downloadEmbyImage(
+  if (!server) return null;
+
+  try {
+    const token = decryptSecret(server.token_enc, config.appSecret);
+    const primary = await downloadEmbyImage(
+      server.base_url,
+      token,
+      source.embyItemId,
+      source.imageType,
+      source.maxWidth,
+    );
+    if (primary) {
+      return await writePosterAsync(config.posterDir, source.cacheKey, primary.buffer, primary.contentType);
+    }
+
+    if (source.fallbackItemId && source.fallbackType) {
+      const fb = await downloadEmbyImage(
         server.base_url,
         token,
-        source.embyItemId,
-        source.imageType,
+        source.fallbackItemId,
+        source.fallbackType,
         source.maxWidth,
       );
-      if (primary) {
-        return await writePosterAsync(config.posterDir, source.cacheKey, primary.buffer, primary.contentType);
-      }
-
-      if (source.fallbackItemId && source.fallbackType) {
-        const fb = await downloadEmbyImage(
-          server.base_url,
-          token,
-          source.fallbackItemId,
-          source.fallbackType,
-          source.maxWidth,
+      if (fb) {
+        return await writePosterAsync(
+          config.posterDir,
+          `${source.cacheKey}:fb`,
+          fb.buffer,
+          fb.contentType,
         );
-        if (fb) {
-          return await writePosterAsync(
-            config.posterDir,
-            `${source.cacheKey}:fb`,
-            fb.buffer,
-            fb.contentType,
-          );
-        }
+      }
+    }
+
+    if (source.secondaryFallbackItemId && source.secondaryFallbackType) {
+      const fb2 = await downloadEmbyImage(
+        server.base_url,
+        token,
+        source.secondaryFallbackItemId,
+        source.secondaryFallbackType,
+        source.maxWidth,
+      );
+      if (fb2) {
+        return await writePosterAsync(
+          config.posterDir,
+          `${source.cacheKey}:fb2`,
+          fb2.buffer,
+          fb2.contentType,
+        );
+      }
+    }
+  } catch (err) {
+    logger.warn('images', `从 Emby 拉取图片失败 (${source.embyItemId})`, {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  return null;
+}
+
+async function tryFetchFromTmdb(
+  database: AppDatabase,
+  config: AppConfig,
+  tmdbApiKey: string,
+  source: ImageSourceRef | null,
+  kind: 'poster' | 'backdrop',
+  meta: MediaLookupMeta | undefined,
+  allowPosterForBackdrop: boolean,
+): Promise<string | null> {
+  if (!tmdbApiKey) return null;
+
+  const tmdbType = meta?.tmdbType || source?.tmdbType;
+  if (!tmdbType) return null;
+
+  let tmdbId = (meta?.tmdbId || source?.tmdbId || '').trim() || null;
+  if (!tmdbId && meta) {
+    try {
+      tmdbId = await resolveTmdbId(tmdbApiKey, tmdbType, {
+        imdbId: meta.imdbId,
+        tvdbId: meta.tvdbId,
+        title: meta.title,
+        year: meta.year,
+      });
+      if (tmdbId && meta.mediaId) {
+        database.db
+          .prepare('UPDATE media_items SET tmdb_id = COALESCE(tmdb_id, ?) WHERE id = ?')
+          .run(tmdbId, meta.mediaId);
       }
     } catch (err) {
-      logger.warn('images', `从 Emby 拉取图片失败 (${source.embyItemId})`, {
+      logger.warn('images', `TMDB ID 自动匹配失败 (${meta.title || ''})`, {
         error: err instanceof Error ? err.message : String(err),
       });
     }
   }
 
-  // Fallback to TMDB ONLY when Emby did not return an image and TMDB_API_KEY is configured
-  if (config.tmdbApiKeyEnv && source.tmdbType && source.tmdbId) {
-    try {
-      const tmdb = await fetchTmdbMetadata(
-        config.tmdbApiKeyEnv,
-        source.tmdbType,
-        source.tmdbId,
-        config.posterDir,
-        { needPoster: kind === 'poster', needBackdrop: kind === 'backdrop' },
-      );
-      const file = kind === 'poster' ? tmdb?.posterFile : tmdb?.backdropFile;
-      if (file) return file;
-    } catch (err) {
-      logger.warn('images', `TMDB 兜底图片失败 (${source.tmdbType}:${source.tmdbId})`, {
-        error: err instanceof Error ? err.message : String(err),
-      });
+  if (!tmdbId) return null;
+
+  try {
+    const img = await downloadTmdbImage(tmdbApiKey, {
+      mediaType: tmdbType,
+      tmdbId,
+      kind,
+      seasonNumber: meta?.seasonNumber ?? source?.seasonNumber ?? null,
+      episodeNumber: meta?.episodeNumber ?? source?.episodeNumber ?? null,
+      allowPosterForBackdrop,
+    });
+    if (img) {
+      return await writePosterAsync(config.posterDir, img.cacheKey, img.buffer, img.contentType);
     }
+  } catch (err) {
+    logger.warn('images', `从 TMDB 拉取图片失败 (${tmdbType}:${tmdbId})`, {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  return null;
+}
+
+async function resolveFromSource(
+  database: AppDatabase,
+  config: AppConfig,
+  source: ImageSourceRef | null,
+  kind: 'poster' | 'backdrop',
+  meta?: MediaLookupMeta,
+): Promise<string | null> {
+  const { apiKey: tmdbApiKey } = getTmdbApiKey(database, config);
+  const priority = getImageSourcePriority(database);
+
+  if (tmdbApiKey && priority === 'tmdb_first') {
+    // Prefer TMDB (episode still / backdrop / poster), fall back to Emby if TMDB lacks that image,
+    // and finally fall back to TMDB poster as last resort for backdrop cards.
+    const tmdbPrimary = await tryFetchFromTmdb(database, config, tmdbApiKey, source, kind, meta, false);
+    if (tmdbPrimary) return tmdbPrimary;
+
+    const embyImg = await tryFetchFromEmby(database, config, source);
+    if (embyImg) return embyImg;
+
+    if (kind === 'backdrop') {
+      const tmdbPosterFallback = await tryFetchFromTmdb(database, config, tmdbApiKey, source, kind, meta, true);
+      if (tmdbPosterFallback) return tmdbPosterFallback;
+    }
+    return null;
+  }
+
+  // Emby first (default when TMDB key is not configured, or when admin explicitly selects emby_first)
+  const embyImg = await tryFetchFromEmby(database, config, source);
+  if (embyImg) return embyImg;
+
+  if (tmdbApiKey) {
+    const tmdbFallback = await tryFetchFromTmdb(database, config, tmdbApiKey, source, kind, meta, true);
+    if (tmdbFallback) return tmdbFallback;
   }
 
   return null;
@@ -349,15 +525,28 @@ export async function ensureMediaImage(
   kind: 'poster' | 'backdrop',
 ): Promise<string | null> {
   const row = database.db
-    .prepare(
-      'SELECT poster_path, backdrop_path, poster_source_json, backdrop_source_json FROM media_items WHERE id = ?',
-    )
+    .prepare(`
+      SELECT poster_path, backdrop_path, poster_source_json, backdrop_source_json,
+             media_type, title, series_title, season_number, episode_number,
+             year, tmdb_id, imdb_id, tvdb_id
+      FROM media_items
+      WHERE id = ?
+    `)
     .get(mediaId) as
     | {
         poster_path: string | null;
         backdrop_path: string | null;
         poster_source_json: string | null;
         backdrop_source_json: string | null;
+        media_type: 'movie' | 'episode';
+        title: string;
+        series_title: string | null;
+        season_number: number | null;
+        episode_number: number | null;
+        year: number | null;
+        tmdb_id: string | null;
+        imdb_id: string | null;
+        tvdb_id: string | null;
       }
     | undefined;
 
@@ -370,12 +559,28 @@ export async function ensureMediaImage(
   }
 
   const sourceJson = kind === 'poster' ? row.poster_source_json : row.backdrop_source_json;
-  if (!sourceJson) return null;
+  let source: ImageSourceRef | null = null;
+  if (sourceJson) {
+    try {
+      source = JSON.parse(sourceJson) as ImageSourceRef;
+    } catch {
+      source = null;
+    }
+  }
 
-  let source: ImageSourceRef;
-  try {
-    source = JSON.parse(sourceJson) as ImageSourceRef;
-  } catch {
+  const meta: MediaLookupMeta = {
+    mediaId,
+    tmdbType: row.media_type === 'movie' ? 'movie' : 'tv',
+    tmdbId: row.tmdb_id,
+    imdbId: row.imdb_id,
+    tvdbId: row.tvdb_id,
+    title: row.media_type === 'episode' ? row.series_title || row.title : row.title,
+    year: row.year,
+    seasonNumber: row.season_number,
+    episodeNumber: row.episode_number,
+  };
+
+  if (!source && !meta.tmdbId && !meta.imdbId && !meta.tvdbId && !meta.title) {
     return null;
   }
 
@@ -383,7 +588,7 @@ export async function ensureMediaImage(
   const existingPromise = inflightImageLoads.get(inflightKey);
   if (existingPromise) return existingPromise;
 
-  const task = resolveFromSource(database, config, source, kind)
+  const task = resolveFromSource(database, config, source, kind, meta)
     .then((filename) => {
       if (filename) {
         const col = kind === 'poster' ? 'poster_path' : 'backdrop_path';
@@ -405,8 +610,16 @@ export async function ensureLatestItemPoster(
   latestId: number,
 ): Promise<string | null> {
   const row = database.db
-    .prepare('SELECT poster_path, poster_source_json FROM latest_items WHERE id = ?')
-    .get(latestId) as { poster_path: string | null; poster_source_json: string | null } | undefined;
+    .prepare('SELECT media_type, title, year, poster_path, poster_source_json FROM latest_items WHERE id = ?')
+    .get(latestId) as
+    | {
+        media_type: 'movie' | 'series' | 'episode';
+        title: string;
+        year: number | null;
+        poster_path: string | null;
+        poster_source_json: string | null;
+      }
+    | undefined;
 
   if (!row) return null;
 
@@ -414,20 +627,30 @@ export async function ensureLatestItemPoster(
     touchCachedImage(config.posterDir, row.poster_path);
     return row.poster_path;
   }
-  if (!row.poster_source_json) return null;
 
-  let source: ImageSourceRef;
-  try {
-    source = JSON.parse(row.poster_source_json) as ImageSourceRef;
-  } catch {
-    return null;
+  let source: ImageSourceRef | null = null;
+  if (row.poster_source_json) {
+    try {
+      source = JSON.parse(row.poster_source_json) as ImageSourceRef;
+    } catch {
+      source = null;
+    }
   }
+
+  const meta: MediaLookupMeta = {
+    tmdbType: row.media_type === 'movie' ? 'movie' : 'tv',
+    tmdbId: source?.tmdbId || null,
+    title: row.title,
+    year: row.year,
+  };
+
+  if (!source && !meta.title) return null;
 
   const inflightKey = `latest:${latestId}`;
   const existingPromise = inflightImageLoads.get(inflightKey);
   if (existingPromise) return existingPromise;
 
-  const task = resolveFromSource(database, config, source, 'poster')
+  const task = resolveFromSource(database, config, source, 'poster', meta)
     .then((filename) => {
       if (filename) {
         database.db.prepare('UPDATE latest_items SET poster_path = ? WHERE id = ?').run(filename, latestId);

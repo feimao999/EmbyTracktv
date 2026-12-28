@@ -51,11 +51,20 @@ export interface ImageCacheStats {
   lastCleanupAt: string | null;
 }
 
+export type ImageSourcePriority = 'tmdb_first' | 'emby_first';
+
+export interface AdminTmdbSettings {
+  hasApiKey: boolean;
+  keySource: 'db' | 'env' | 'none';
+  imageSourcePriority: ImageSourcePriority;
+}
+
 export interface AdminSettings {
   localAuthEnabled: boolean;
   syncIntervalMinutes: number;
   imageCacheTtlDays?: number;
   imageCacheMaxMb?: number;
+  tmdb?: AdminTmdbSettings;
   publicUrl: string;
   authentik: AdminOidcAuthentik;
   google: AdminOidcGoogle;
@@ -388,12 +397,22 @@ export const api = {
   updateAdminSettings: (payload: {
     syncIntervalMinutes?: number;
     imageCacheTtlDays?: number;
+    tmdb?: {
+      apiKey?: string;
+      clearApiKey?: boolean;
+      imageSourcePriority?: ImageSourcePriority;
+    };
     authentik?: Partial<AdminOidcAuthentik> & { clientSecret?: string };
     google?: Partial<AdminOidcGoogle> & { clientSecret?: string };
   }) =>
     apiFetch<AdminSettings>('/api/auth/admin/settings', {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+  testTmdbApiKey: (apiKey?: string) =>
+    apiFetch<{ ok: boolean }>('/api/auth/admin/tmdb/test', {
+      method: 'POST',
+      body: JSON.stringify({ apiKey }),
     }),
   getAdminImageCache: () => apiFetch<ImageCacheStats>('/api/auth/admin/image-cache'),
   clearAdminImageCache: () =>
